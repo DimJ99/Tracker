@@ -85,7 +85,8 @@ function series(field) {
   return Object.keys(S.days).sort().filter(d => S.days[d][field] > 0).map(d => ({ d, x: dayNum(d), y: S.days[d][field] }));
 }
 function calSeries() {
-  return Object.keys(S.days).sort().map(d => ({ d, x: dayNum(d), y: calTotal(S.days[d]) })).filter(p => p.y);
+  // Skipped days (forgot to log / partial log) are left out of every average and estimate
+  return Object.keys(S.days).sort().filter(d => !S.days[d].skip).map(d => ({ d, x: dayNum(d), y: calTotal(S.days[d]) })).filter(p => p.y);
 }
 const inWin = (pts, a, b) => pts.filter(p => p.x > a && p.x <= b);
 
@@ -384,9 +385,11 @@ function renderToday() {
     : `<li data-act="edit-cal" data-id="${c.id}"><span>${esc(c.label || 'Entry')}</span><span class="kc">${c.kcal}</span></li>`).join('');
 
   return `${alertsHtml(st)}
+  ${missedBanner()}
   <section class="card">
     <div class="card-h"><h2>${isToday ? 'Morning check-in' : 'Check-in'}</h2>
-      <input class="date-in" type="date" id="log-date" value="${ds}" max="${todayStr()}"></div>
+      <div class="date-nav"><button class="dn" data-act="day-step" data-d="-1" aria-label="Previous day">◀</button><input class="date-in" type="date" id="log-date" value="${ds}" max="${todayStr()}"><button class="dn" data-act="day-step" data-d="1" ${isToday ? 'disabled' : ''} aria-label="Next day">▶</button></div></div>
+    ${isToday ? '' : `<div class="past-note">Editing a past day · <button class="linkbtn" data-act="goto-day" data-d="${todayStr()}">back to today</button></div>`}
     <label>Weight <span class="unit">lb</span><input id="in-weight" class="num-in" type="number" inputmode="decimal" step="0.1" value="${d.weight ?? ''}" placeholder="${st.wLast ? st.wLast.y : '—'}"></label>
     <div class="row" style="margin-top:10px">
       <label>Waist <span class="unit">in</span><input id="in-waist" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.waist ?? ''}" placeholder="${st.waistLast ? st.waistLast.y : '—'}"></label>
@@ -400,6 +403,7 @@ function renderToday() {
   ${renderMeasCard(d)}
 
   <section class="card">
+    ${d.skip ? `<div class="skipped-note">⊘ Skipped. Not counted in averages or auto-adjust. <button class="linkbtn" data-act="skip-day">Undo</button></div>` : ''}
     <div class="card-h"><h2>Calories${isToday ? '' : ' · ' + fmtDate(ds)}</h2>
       <button class="tgt-btn" data-act="edit-target">Target ${tgt} ✎</button></div>
     ${ui.editTarget ? `<form id="tgt-form" class="row tgt-form">
@@ -424,6 +428,7 @@ function renderToday() {
     <div class="quick">${[100, 250, 500].map(k => `<button class="chip" data-act="quick" data-k="${k}">+${k}</button>`).join('')}
       ${foods.map(f => `<button class="chip food" data-act="quick" data-k="${f.kcal}" data-l="${esc(f.label)}">${esc(f.label)} <span>${f.kcal}</span></button>`).join('')}</div>
     ${entries ? `<ul class="list entries">${entries}</ul><div class="small muted hint">Tap an entry to edit it.</div>` : ''}
+    ${!isToday && !d.skip ? `<button class="btn full ghost" data-act="skip-day">Skip this day (forgot / partial log)</button>` : ''}
   </section>
 
   ${renderAdjust(st)}
@@ -471,6 +476,26 @@ function renderMeasCard(d) {
       <div class="small muted" style="margin-top:8px">Every 2–4 weeks: same time of day, same spot, tape snug but not tight. Arms flexed, quads mid-thigh.</div>
       <button class="btn primary full" data-act="save-meas">Save measurements</button>` : ''}
   </section>`;
+}
+
+// Past 7 days (since you started) with no calories logged and not skipped
+function missedDays() {
+  const logged = Object.keys(S.days).filter(k => calTotal(S.days[k]) || S.days[k].weight).sort();
+  if (!logged.length) return [];
+  const t = dayNum(todayStr()), first = dayNum(logged[0]), out = [];
+  for (let i = 7; i >= 1; i--) {
+    const x = t - i; if (x < first) continue;
+    const d = S.days[fromNum(x)];
+    if (!d || (!calTotal(d) && !d.skip)) out.push(fromNum(x));
+  }
+  return out;
+}
+function missedBanner() {
+  const m = missedDays(); if (!m.length) return '';
+  return `<div class="alert miss"><b>${m.length === 1 ? '1 day' : m.length + ' days'} without calories</b>
+    Tap a day to fill it in, or skip so it doesn't throw off your averages.
+    <div class="chips">${m.map(ds => `<button class="chip" data-act="goto-day" data-d="${ds}">${fmtDate(ds)}</button>`).join('')}
+    <button class="chip skipall" data-act="skip-missed">Skip ${m.length === 1 ? 'it' : 'all'}</button></div></div>`;
 }
 
 function renderAdjust(st) {
@@ -676,7 +701,7 @@ function weeklyRows() {
     const day = S.days[d];
     if (day.weight) weeks[wk].w.push(day.weight);
     if (day.waist) weeks[wk].wa.push(day.waist);
-    const c = calTotal(day); if (c) weeks[wk].c.push(c);
+    const c = day.skip ? null : calTotal(day); if (c) weeks[wk].c.push(c);
   }
   const rows = Object.values(weeks).sort((a, b) => a.x - b.x).map(w => ({ x: w.x, w: avg(w.w), wa: avg(w.wa), c: avg(w.c) }));
   rows.forEach((r, i) => { const p = rows[i - 1]; r.dw = p && p.w && r.w && r.x - p.x === 7 ? r.w - p.w : null; });
@@ -914,6 +939,10 @@ main.addEventListener('click', e => {
     case 'cutgoal': S.settings.cutRate = +b.dataset.v; break;
     case 'phase': S.settings.phase = b.dataset.p; break;
     case 'sex': S.settings.sex = b.dataset.p; break;
+    case 'day-step': { const x = dayNum(ui.logDate) + +b.dataset.d; if (x <= dayNum(todayStr())) ui.logDate = fromNum(x); ui.editCal = null; render(); return; }
+    case 'goto-day': ui.logDate = b.dataset.d; ui.editCal = null; render(); scrollTo(0, 0); return;
+    case 'skip-day': { const d = day(); if (d.skip) delete d.skip; else d.skip = true; break; }
+    case 'skip-missed': for (const ds of missedDays()) (S.days[ds] ||= {}).skip = true; break;
     case 'toggle-meas': ui.showMeas = !ui.showMeas; render(); return;
     case 'save-meas': {
       const d = day();
