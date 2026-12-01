@@ -490,6 +490,33 @@ function renderAdjust(st) {
   </section>`;
 }
 
+/* Read-only look at what the next upper day will recommend (same logic the workout uses). */
+function previewRow(sl, v, mode) {
+  const heavy = mode === 'heavy';
+  const n = heavy ? v.heavy.sets : sl.lastN || 2;
+  const rec = recommend(sl, v, n, mode);
+  const tgt = o => `${o.sets[0].w} × ${o.sets[0].r}${heavy ? '' : '+'}`;
+  const main = rec.options.find(o => o.key === rec.primary), alt = rec.options.find(o => o.key !== rec.primary);
+  return `<div class="pv-row">
+    <div class="pv-l"><div class="pv-slot">${esc(sl.name)}</div><div class="pv-var">${esc(v.name)}${heavy ? ` · heavy ${v.heavy.sets}×${v.heavy.reps}` : ` · ${n} sets`}</div></div>
+    <div class="pv-tgt">${main ? `<b>${tgt(main)}</b><span>${esc(main.title)}${alt ? ` · or ${tgt(alt)}` : ''}</span>` : '<span>No history yet</span>'}</div>
+  </div>`;
+}
+function renderPreview() {
+  if (!S.sessions.length) return '';
+  const rows = S.template.map(sl => {
+    if (ui.previewAll) return sl.variants.flatMap(v => [previewRow(sl, v, 'vol'), ...(v.heavy ? [previewRow(sl, v, 'heavy')] : [])]).join('');
+    const v = varById(sl, sl.last) || sl.variants[0];
+    return previewRow(sl, v, v.heavy && sl.lastMode === 'heavy' ? 'heavy' : 'vol');
+  }).join('');
+  return `<section class="card">
+    <div class="card-h"><h2>Next upper day</h2>
+      <button class="tgt-btn" data-act="preview-all">${ui.previewAll ? 'Last used only' : 'All variations'}</button></div>
+    <div class="small muted" style="margin-bottom:6px">Set 1 target: hit at least this. ${ui.previewAll ? '' : 'Shows the variation you used last time.'}</div>
+    ${rows}
+  </section>`;
+}
+
 function renderLift() {
   if (S.active) return renderSession();
   const sess = [...S.sessions].sort((a, b) => b.date.localeCompare(a.date) || b.t - a.t);
@@ -500,6 +527,7 @@ function renderLift() {
     <p class="muted" style="margin:0 0 4px">${sess.length ? 'Last session: ' + fmtDate(sess[0].date) : 'No sessions yet.'}</p>
     <button class="btn primary full" data-act="start">Start upper day</button>
   </section>
+  ${renderPreview()}
   <section class="card">
     <h2>Exercise progress</h2>
     <select id="prog-var">${opts}</select>
@@ -854,6 +882,7 @@ main.addEventListener('click', e => {
     }
     case 'meas-toggle': { const k = b.dataset.k, m = S.settings.measures; S.settings.measures = m.includes(k) ? m.filter(x => x !== k) : Object.keys(MEAS).filter(x => x === k || m.includes(x)); break; }
     case 'meas-k': ui.measK = b.dataset.k; break;
+    case 'preview-all': ui.previewAll = !ui.previewAll; break;
     case 'apply-adjust': S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
     case 'keep-adjust': S.settings.lastAdjust = todayStr(); break;
     case 'use-phase': S.settings.phase = b.dataset.p; S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;

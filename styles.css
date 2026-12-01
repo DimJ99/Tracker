@@ -187,3 +187,11 @@ table.wk th{color:var(--muted);font-weight:700;border-top:0;font-size:11px;text-
 .seg.scroll{display:flex;overflow-x:auto;max-width:100%;scrollbar-width:none}
 .seg.scroll::-webkit-scrollbar{display:none}
 .seg.scroll button{flex:0 0 auto}
+
+/* next upper day preview */
+.pv-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 0;border-top:1px solid var(--line)}
+.pv-slot{font-weight:800}
+.pv-var{font-size:12.5px;color:var(--muted)}
+.pv-tgt{text-align:right;display:flex;flex-direction:column;align-items:flex-end}
+.pv-tgt b{font-size:18px;font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap}
+.pv-tgt span{font-size:12px;color:var(--muted);white-space:nowrap}
