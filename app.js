@@ -24,11 +24,11 @@ const fmtShort = n => { const s = fromNum(n); return +s.slice(5, 7) + '/' + +s.s
 const DEFAULT_TEMPLATE = [
   { id: 'press', name: 'Press', repMin: 6, repMax: 10, variants: [['Incline DB Press', 5], ['Flat Bench Press', 5, { sets: 5, reps: 3 }]] },
   { id: 'row', name: 'Row', repMin: 6, repMax: 10, variants: [['T-Bar Row', 5], ['Seated DB Row', 5]] },
-  { id: 'lateral', name: 'Lateral Raise', repMin: 6, repMax: 10, variants: [['Cable Lateral Raise', 2.5], ['DB Lateral Raise', 5]] },
+  { id: 'lateral', name: 'Lateral Raise', repMin: 12, repMax: 20, variants: [['Cable Lateral Raise', 2.5], ['DB Lateral Raise', 5]] },
   { id: 'fly', name: 'Fly', repMin: 6, repMax: 10, variants: [['DB Fly', 5], ['Pec Deck Fly', 10]] },
   { id: 'lat', name: 'Lat Pull', repMin: 6, repMax: 10, variants: [['Lat Pulldown', 5], ['1-Arm Iso-Lateral Row', 5]] },
-  { id: 'curl', name: 'Curl', repMin: 6, repMax: 10, variants: [['Hammer Curl', 5], ['Incline DB Curl', 5], ['Cable Curl', 5], ['Preacher Curl', 5]] },
-  { id: 'tri', name: 'Triceps', repMin: 6, repMax: 10, variants: [['DB Overhead Extension', 5], ['Cable Overhead Extension', 5], ['Triceps Pushdown', 5]] },
+  { id: 'curl', name: 'Curl', repMin: 8, repMax: 12, variants: [['Hammer Curl', 5], ['Incline DB Curl', 5], ['Cable Curl', 5], ['Preacher Curl', 5]] },
+  { id: 'tri', name: 'Triceps', repMin: 10, repMax: 15, variants: [['DB Overhead Extension', 5], ['Cable Overhead Extension', 5], ['Triceps Pushdown', 5]] },
   { id: 'abs', name: 'Abs', repMin: 10, repMax: 20, variants: [['Decline Crunch', 5]] },
 ];
 
@@ -41,7 +41,7 @@ function fresh() {
       variants: s.variants.map(([name, inc, heavy], i) => ({ id: s.id + '-' + i, name, inc, heavy: heavy || null })),
     })),
     sessions: [],   // { id, date, t, ex:[{ slot, v, name, mode, sets:[{w,r,f}] }] }  mode: 'vol' | 'heavy'
-    active: null, ver: 2,
+    active: null, ver: 3,
   };
 }
 function load() {
@@ -52,17 +52,23 @@ function load() {
   return fresh();
 }
 function migrate(s) {
-  if (s.ver >= 2) return;
+  if (s.ver >= 3) return;
+  if (s.ver === 2) {
+    // v3: isolation work gets higher rep ranges (only if still on the old 6–10 default)
+    const v3 = { lateral: [12, 20], curl: [8, 12], tri: [10, 15] };
+    for (const sl of s.template) if (v3[sl.id] && sl.repMin === 6 && sl.repMax === 10) [sl.repMin, sl.repMax] = v3[sl.id];
+    s.ver = 3; return;
+  }
   // v2: 6–10 rep ranges, bench heavy mode, DB fly, two-level waist alert
   if (s.settings.waistMax != null) { s.settings.waistWarn = s.settings.waistMax; delete s.settings.waistMax; }
   for (const sl of s.template) {
-    if (sl.id !== 'abs' && DEFAULT_TEMPLATE.some(d => d.id === sl.id)) { sl.repMin = 6; sl.repMax = 10; }
+    const def = DEFAULT_TEMPLATE.find(d => d.id === sl.id); if (def) { sl.repMin = def.repMin; sl.repMax = def.repMax; }
     for (const v of sl.variants) {
       if (v.name === 'Flat Bench Press' && !v.heavy) v.heavy = { sets: 5, reps: 3 };
       if (v.name === 'Cable Fly') v.name = 'DB Fly';
     }
   }
-  s.ver = 2;
+  s.ver = 3;
 }
 let S = load();
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
