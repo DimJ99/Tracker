@@ -34,7 +34,7 @@ const DEFAULT_TEMPLATE = [
 
 function fresh() {
   return {
-    settings: { phase: 'bulk', goalRate: 0.5, cutRate: 1, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000, lastAdjust: null, height: null, sex: 'm', measures: ['shoulders', 'chest', 'arms', 'quads', 'calves'] },
+    settings: { phase: 'bulk', goalRate: 0.5, cutRate: 1, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000, lastAdjust: null, waistCutoff: null, height: null, sex: 'm', measures: ['shoulders', 'chest', 'arms', 'quads', 'calves'] },
     days: {},       // 'YYYY-MM-DD': { weight, waist, neck, hip, cals:[{id,kcal,label}] }
     template: DEFAULT_TEMPLATE.map(s => ({
       id: s.id, name: s.name, repMin: s.repMin, repMax: s.repMax, last: null, lastN: 2,
@@ -152,6 +152,14 @@ function stats() {
   const wa = inWin(Wa, t - 28, t);
   o.waistRate = (wa.length >= 3 && wa[wa.length - 1].x - wa[0].x >= 10) ? slope(wa) * 7 : null;
   o.waistLast = Wa.length ? Wa[Wa.length - 1] : null;
+  // Hard cutoff: average of your last two waist readings (if within 14 days) so one sloppy tape reading can't trigger it
+  const cutoff = S.settings.waistCutoff;
+  if (cutoff && o.waistLast) {
+    const prev = Wa.length > 1 && Wa[Wa.length - 1].x - Wa[Wa.length - 2].x <= 14 ? Wa[Wa.length - 2] : null;
+    o.waistNow = r2(prev ? (o.waistLast.y + prev.y) / 2 : o.waistLast.y);
+    o.waistCut = o.waistNow >= cutoff;
+    o.waistNear = !o.waistCut && o.waistNow >= cutoff - 0.25;
+  }
   o.waistLevel = o.waistRate == null ? 'na' : o.waistRate > S.settings.waistCrit ? 'crit' : o.waistRate > S.settings.waistWarn ? 'warn' : 'ok';
 
   // Calories: last 7 complete days (today excluded – it isn't finished)
@@ -344,8 +352,17 @@ function render() {
 
 const pill = (cls, icon, text) => `<span class="pill ${cls}">${icon} ${esc(text)}</span>`;
 
+// Calories for a cut: from maintenance estimate if we have one, else strip the surplus off the current target
+const cutKcal = st => round25(st.tdee ? st.tdee - S.settings.cutRate * 500
+  : S.settings.calTarget - ((S.settings.phase === 'bulk' ? S.settings.goalRate : 0) + S.settings.cutRate) * 500);
+
 function alertsHtml(st) {
   let h = '';
+  const co = S.settings.waistCutoff;
+  if (st.waistCut && S.settings.phase !== 'cut') h += `<div class="alert crit hard"><b>🛑 Waist cutoff reached. Time to cut.</b>Your waist is at ${st.waistNow} in (cutoff ${co} in). Stop the bulk and cut back down before gaining more.
+    <button class="btn primary full" data-act="use-phase" data-p="cut" data-k="${cutKcal(st)}">Switch to Cut · ${cutKcal(st)} kcal</button></div>`;
+  else if (st.waistCut) h += `<div class="alert warn"><b>✂ Cutting: waist ${st.waistNow} in</b>Keep going until you're comfortably under your ${co} in cutoff.</div>`;
+  else if (st.waistNear) h += `<div class="alert warn"><b>▲ Close to your waist cutoff</b>Waist ${st.waistNow} in, cutoff ${co} in. You're within a quarter inch.</div>`;
   if (st.waistLevel === 'crit') h += `<div class="alert crit"><b>⚠ Waist rising way too fast</b>Waist trend is ${sign(st.waistRate)} in/wk (alarm at ${S.settings.waistCrit}). You're gaining too much fat. Cut ~250 kcal/day now.</div>`;
   else if (st.waistLevel === 'warn') h += `<div class="alert warn"><b>▲ Waist creeping up</b>Waist trend is ${sign(st.waistRate)} in/wk (warning at ${S.settings.waistWarn}). Keep an eye on it, or trim ~100–150 kcal/day.</div>`;
   if (st.wStatus === 'fast') h += `<div class="alert warn"><b>▲ ${S.settings.phase === 'cut' ? 'Losing slower than planned' : 'Gaining faster than planned'}</b>Weight trend ${sign(st.wRate)} lb/wk vs goal ${sign(st.goal)} lb/wk. See Weekly auto-adjust below.</div>`;
@@ -381,7 +398,7 @@ function renderToday() {
   const hiTxt = ph === 'cut' ? 'Losing too slow' : ph === 'maintain' ? 'Gaining' : 'Too fast';
   const loTxt = ph === 'cut' ? 'Losing too fast' : ph === 'maintain' ? 'Losing' : 'Too slow';
   const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', hiTxt), slow: pill('warn', '▼', loTxt), na: pill('na', '…', 'Need ~1 wk') }[st.wStatus];
-  const waPill = { na: pill('na', '…', 'Need ~2 wks'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
+  const waPill = st.waistCut ? pill('crit', '🛑', 'Cutoff') : { na: pill('na', '…', 'Need ~2 wks'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
   const cPill = st.cAvg == null ? pill('na', '…', 'No data') : st.cAvg > tgt + 150 ? pill('warn', '▲', `${Math.round(st.cAvg - tgt)} over`) : st.cAvg < tgt - 150 ? pill('warn', '▼', `${Math.round(tgt - st.cAvg)} under`) : pill('good', '✓', 'On target');
 
   const foods = recentFoods();
@@ -451,7 +468,7 @@ function renderToday() {
       <div class="k">Waist trend</div>
       <div class="v">${st.waistRate == null ? '—' : sign(st.waistRate) + '<small> in/wk</small>'}</div>
       ${waPill}
-      <div class="small muted">Latest ${st.waistLast ? st.waistLast.y + ' in' : '—'} · warn +${S.settings.waistWarn}, alarm +${S.settings.waistCrit}</div>
+      <div class="small muted">Latest ${st.waistLast ? st.waistLast.y + ' in' : '—'}${S.settings.waistCutoff ? ` · cutoff ${S.settings.waistCutoff} in` : ''} · warn +${S.settings.waistWarn}, alarm +${S.settings.waistCrit}/wk</div>
     </div>
     <div class="tile wide">
       <div class="k">Est. body fat · Navy</div>
@@ -511,6 +528,13 @@ function renderAdjust(st) {
   if (!a) return `<section class="card adjust"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('na', '…', 'Collecting')}</div>
     <div class="small muted">Log your weight most mornings and your calories daily. After about a week it compares what you ate with how your weight and waist moved, then corrects your target for bulk, maintain or cut.</div></section>`;
   const conf = { solid: '21-day data', good: '14-day data', rough: '7-day data (rough)' }[st.est.conf];
+  if (st.waistCut && s.phase !== 'cut') {
+    const ck = cutKcal(st);
+    return `<section class="card adjust due"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('crit', '🛑', 'Cutoff hit')}</div>
+      <div class="verdict down">Switch to <b>Cut</b>: target <b>${s.calTarget} → ${ck}</b></div>
+      <div class="why"><div>Waist <b>${st.waistNow} in</b> ≥ your <b>${s.waistCutoff} in</b> hard cutoff</div><div>Cut at ${sign(-s.cutRate)} lb/wk until you're back under it</div></div>
+      <button class="btn primary full" data-act="use-phase" data-p="cut" data-k="${ck}">Switch to Cut</button></section>`;
+  }
   const head = Math.abs(a.delta) < 50
     ? `<div class="verdict ok">✓ Stay at <b>${s.calTarget}</b>. You're on track.</div>`
     : `<div class="verdict ${a.delta > 0 ? 'up' : 'down'}">${a.delta > 0 ? '▲ Raise' : '▼ Lower'} target <b>${s.calTarget} → ${a.next}</b> <span>(${a.delta > 0 ? '+' : ''}${a.delta}/day)</span></div>
@@ -746,6 +770,9 @@ function renderSettings() {
       <label>Alarm (in/wk)<input type="number" step="0.025" inputmode="decimal" data-set="waistCrit" value="${s.waistCrit}"></label>
     </div>
     <div class="small muted" style="margin-top:6px">${s.waistWarn} in/wk ≈ ${r2(s.waistWarn * 4.33)} in/month · ${s.waistCrit} in/wk ≈ ${r2(s.waistCrit * 4.33)} in/month.</div>
+    <h3>Hard cutoff</h3>
+    <label>Waist size that means "time to cut" (in)<input type="number" step="0.25" inputmode="decimal" data-set="waistCutoff" data-nullable="1" value="${s.waistCutoff ?? ''}" placeholder="Off, e.g. 34"></label>
+    <div class="small muted" style="margin-top:6px">Uses the average of your last two waist readings. Leave blank to turn it off.</div>
   </section>
   <section class="card">
     <h2>Calorie target</h2>
@@ -1016,7 +1043,7 @@ main.addEventListener('change', e => {
     });
     return;
   }
-  if (el.dataset.set) { const v = num(el.value); if (v != null) { S.settings[el.dataset.set] = v; save(); render(); } return; }
+  if (el.dataset.set) { const v = num(el.value); if (v != null || el.dataset.nullable) { S.settings[el.dataset.set] = v; save(); render(); } return; }
   if (el.dataset.hk) { const v = S.template[+el.dataset.slot].variants[+el.dataset.var], n = num(el.value); if (n > 0) { v.heavy[el.dataset.hk] = Math.round(n); save(); } return; }
   if (el.dataset.slot != null) {
     const sl = S.template[+el.dataset.slot];

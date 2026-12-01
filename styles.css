@@ -214,3 +214,8 @@ table.wk th{color:var(--muted);font-weight:700;border-top:0;font-size:11px;text-
 .alert.miss{border-color:rgba(255,122,61,.45);background:rgba(255,122,61,.08)}
 .alert.miss .chips{margin:10px 0 0}
 .chip.skipall{background:transparent;color:var(--muted)}
+
+/* hard waist cutoff */
+.alert.hard{border-color:var(--crit);background:linear-gradient(160deg,rgba(255,45,85,.2),rgba(255,45,85,.06));box-shadow:0 0 24px rgba(255,45,85,.15)}
+.alert.hard b{font-size:16px}
+.alert.hard .btn{margin-top:10px}
