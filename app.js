@@ -67,7 +67,7 @@ function migrate(s) {
 let S = load();
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 
-const ui = { tab: 'today', logDate: todayStr(), range: 90, progVar: null };
+const ui = { tab: 'today', logDate: todayStr(), range: 90, progVar: null, editCal: null, editTarget: false };
 
 /* ---------- math ---------- */
 function slope(pts) { // least squares, y per x(day)
@@ -266,6 +266,7 @@ function finishSession() {
 const TITLES = { today: 'Today', lift: 'Upper Day', trends: 'Trends', settings: 'Settings' };
 function render() {
   $('#title').textContent = TITLES[ui.tab];
+  $('#sub').textContent = ui.tab === 'today' ? fmtDate(todayStr()) : ui.tab === 'lift' && S.active ? 'In progress' : '';
   document.querySelectorAll('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === ui.tab));
   const m = $('#main');
   m.innerHTML = ({ today: renderToday, lift: renderLift, trends: renderTrends, settings: renderSettings })[ui.tab]();
@@ -284,70 +285,110 @@ function alertsHtml(st) {
   return h;
 }
 
+function ring(frac, over) {
+  const r = 52, c = 2 * Math.PI * r, p = Math.max(0, Math.min(1, frac));
+  return `<svg viewBox="0 0 120 120" class="ring" aria-hidden="true">
+    <circle cx="60" cy="60" r="${r}" class="ring-bg"/>
+    <circle cx="60" cy="60" r="${r}" class="ring-fg ${over ? 'over' : ''}" stroke-dasharray="${(c * p).toFixed(1)} ${c.toFixed(1)}" transform="rotate(-90 60 60)"/></svg>`;
+}
+// Most recent distinct labeled foods, for one-tap re-adding
+function recentFoods(limit = 8) {
+  const seen = new Map();
+  for (const d of Object.keys(S.days).sort().reverse())
+    for (const c of [...(S.days[d].cals || [])].reverse()) {
+      const k = (c.label || '').trim().toLowerCase();
+      if (k && !seen.has(k)) { seen.set(k, c); if (seen.size >= limit) return [...seen.values()]; }
+    }
+  return [...seen.values()];
+}
+
 function renderToday() {
   const ds = ui.logDate, d = S.days[ds] || {}, st = stats(), tgt = S.settings.calTarget;
-  const tot = calTotal(d) || 0, pct = Math.min(100, tot / tgt * 100);
+  const tot = calTotal(d) || 0, over = tot > tgt;
   const isToday = ds === todayStr();
+  const prevW = series('weight').filter(p => p.d < ds).pop();
+  const dW = d.weight && prevW ? d.weight - prevW.y : null;
 
-  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', 'Too fast'), slow: pill('warn', '▼', 'Too slow'), na: pill('na', '…', 'Need ~1 wk of weigh-ins') }[st.wStatus];
-  const waPill = { na: pill('na', '…', 'Need ~2 wks of data'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
+  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', 'Too fast'), slow: pill('warn', '▼', 'Too slow'), na: pill('na', '…', 'Need ~1 wk') }[st.wStatus];
+  const waPill = { na: pill('na', '…', 'Need ~2 wks'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
+  const cPill = st.cAvg == null ? pill('na', '…', 'No data') : st.cAvg > tgt + 150 ? pill('warn', '▲', `${Math.round(st.cAvg - tgt)} over`) : st.cAvg < tgt - 150 ? pill('warn', '▼', `${Math.round(tgt - st.cAvg)} under`) : pill('good', '✓', 'On target');
 
-  let calInfo = `<div class="small muted">Target ${tgt} kcal</div>`;
+  let calInfo = '';
   if (st.tdee) {
-    calInfo = `<div class="small muted">Est. maintenance <b>${Math.round(st.tdee)}</b> kcal · goal pace needs <b>${st.suggest}</b> kcal</div>`;
-    if (st.paceAtAvg != null) calInfo += `<div class="small">At your average you're on pace for <b>${sign(st.paceAtAvg)} lb/wk</b> (goal ${sign(st.goal)})</div>`;
-    if (Math.abs(st.suggest - tgt) >= 50) calInfo += `<button class="btn sm" style="margin-top:8px" data-act="use-suggest">Set target to ${st.suggest}</button>`;
+    calInfo = `<div class="insight"><div>Est. maintenance <b>${Math.round(st.tdee)}</b> · goal pace needs <b>${st.suggest}</b> kcal</div>`;
+    if (st.paceAtAvg != null) calInfo += `<div>At your 7-day average you're on pace for <b>${sign(st.paceAtAvg)} lb/wk</b> (goal ${sign(st.goal)})</div>`;
+    if (Math.abs(st.suggest - tgt) >= 50) calInfo += `<button class="btn sm" data-act="use-suggest">Set target to ${st.suggest}</button>`;
+    calInfo += '</div>';
   } else {
-    calInfo += `<div class="small muted">Maintenance estimate unlocks after ~2–3 weeks of weight + calorie logs.</div>`;
+    calInfo = `<div class="insight muted">Your maintenance estimate shows up after ~2–3 weeks of weight + calorie logs.</div>`;
   }
-  const cPill = st.cAvg == null ? '' : st.cAvg > tgt + 150 ? pill('warn', '▲', `${Math.round(st.cAvg - tgt)} over`) : st.cAvg < tgt - 150 ? pill('warn', '▼', `${Math.round(tgt - st.cAvg)} under`) : pill('good', '✓', 'On target');
+
+  const foods = recentFoods();
+  const entries = (d.cals || []).map(c => ui.editCal === c.id
+    ? `<li class="editing"><input id="ec-kcal" type="number" inputmode="numeric" value="${c.kcal}"><input id="ec-label" value="${esc(c.label)}" placeholder="Label">
+        <button class="btn sm primary" data-act="save-cal" data-id="${c.id}">Save</button><button class="x" data-act="del-cal" data-id="${c.id}" aria-label="Delete">🗑</button></li>`
+    : `<li data-act="edit-cal" data-id="${c.id}"><span>${esc(c.label || 'Entry')}</span><span class="kc">${c.kcal}</span></li>`).join('');
 
   return `${alertsHtml(st)}
   <section class="card">
-    <div class="row"><div><h2 style="margin:0">${isToday ? 'Morning check-in' : 'Check-in'}</h2></div>
-    <input class="shrink" style="width:150px;margin:0" type="date" id="log-date" value="${ds}" max="${todayStr()}"></div>
-    <div class="row" style="margin-top:10px">
-      <label>Weight (lb)<input id="in-weight" type="number" inputmode="decimal" step="0.1" value="${d.weight ?? ''}" placeholder="${st.wLast ? st.wLast.y : ''}"></label>
-      <label>Waist (in) · optional<input id="in-waist" type="number" inputmode="decimal" step="0.05" value="${d.waist ?? ''}" placeholder="${st.waistLast ? st.waistLast.y : ''}"></label>
+    <div class="card-h"><h2>${isToday ? 'Morning check-in' : 'Check-in'}</h2>
+      <input class="date-in" type="date" id="log-date" value="${ds}" max="${todayStr()}"></div>
+    <div class="row">
+      <label>Weight <span class="unit">lb</span><input id="in-weight" class="num-in" type="number" inputmode="decimal" step="0.1" value="${d.weight ?? ''}" placeholder="${st.wLast ? st.wLast.y : '—'}"></label>
+      <label>Waist <span class="unit">in · optional</span><input id="in-waist" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.waist ?? ''}" placeholder="${st.waistLast ? st.waistLast.y : '—'}"></label>
     </div>
+    ${dW != null ? `<div class="small muted" style="margin-top:6px">${sign(dW, 1)} lb vs previous weigh-in. Daily swings are normal, so watch the trend.</div>` : ''}
     <button class="btn primary full" data-act="save-checkin">${d.weight ? 'Update' : 'Save'}</button>
   </section>
 
   <section class="card">
-    <h2>Calories ${isToday ? 'today' : fmtDate(ds)}</h2>
-    <div><span class="big">${tot}</span> <span class="muted">/ ${tgt} kcal · ${tot <= tgt ? (tgt - tot) + ' left' : (tot - tgt) + ' over'}</span></div>
-    <div class="bar"><div class="${tot > tgt ? 'over' : ''}" style="width:${pct}%"></div></div>
-    <form id="cal-form" class="row" style="margin-top:8px">
-      <input id="cal-kcal" type="number" inputmode="numeric" placeholder="kcal" style="flex:0 0 90px">
-      <input id="cal-label" placeholder="What (optional)">
-      <button class="btn primary shrink">Add</button>
-    </form>
-    <ul class="list">${(d.cals || []).map(c => `<li><span>${esc(c.label || 'Entry')}</span><span>${c.kcal} <button class="x" data-act="del-cal" data-id="${c.id}">×</button></span></li>`).join('')}</ul>
-  </section>
-
-  <section class="card">
-    <h2>This week</h2>
-    <div class="tiles">
-      <div class="tile">
-        <div class="k">Weight trend</div>
-        <div class="v">${st.wRate == null ? '—' : sign(st.wRate) + ' lb/wk'}</div>
-        ${wPill} <span class="small muted">goal ${sign(st.goal)} lb/wk</span>
-        <div class="small muted" style="margin-top:6px">7-day avg ${st.wAvg ? r1(st.wAvg) + ' lb' : '—'}${st.wAvg && st.wPrev ? ` (${sign(st.wAvg - st.wPrev, 1)} vs prior week)` : ''}</div>
-      </div>
-      <div class="tile">
-        <div class="k">Waist trend</div>
-        <div class="v">${st.waistRate == null ? '—' : sign(st.waistRate) + ' in/wk'}</div>
-        ${waPill} <span class="small muted">warn +${S.settings.waistWarn} · alarm +${S.settings.waistCrit} in/wk</span>
-        <div class="small muted" style="margin-top:6px">Latest ${st.waistLast ? st.waistLast.y + ' in (' + fmtDate(st.waistLast.d) + ')' : '—'}</div>
-      </div>
-      <div class="tile">
-        <div class="k">Calories · 7-day avg</div>
-        <div class="v">${st.cAvg == null ? '—' : Math.round(st.cAvg) + ' kcal'}</div>
-        ${cPill} <span class="small muted">${st.cDays}/7 days logged</span>
-        <div style="margin-top:6px">${calInfo}</div>
+    <div class="card-h"><h2>Calories${isToday ? '' : ' · ' + fmtDate(ds)}</h2>
+      <button class="tgt-btn" data-act="edit-target">Target ${tgt} ✎</button></div>
+    ${ui.editTarget ? `<form id="tgt-form" class="row tgt-form">
+      <button type="button" class="btn sm" data-act="tgt-step" data-d="-100">−100</button>
+      <input id="tgt-in" type="number" inputmode="numeric" value="${tgt}">
+      <button type="button" class="btn sm" data-act="tgt-step" data-d="100">+100</button>
+      <button class="btn sm primary shrink">Set</button></form>` : ''}
+    <div class="cal-hero">
+      <div class="ring-wrap">${ring(tot / tgt, over)}
+        <div class="ring-c"><div class="ring-n">${Math.abs(tgt - tot)}</div><div class="ring-l">${over ? 'over' : 'left'}</div></div></div>
+      <div class="cal-stats">
+        <div><span class="k">Eaten</span><b>${tot}</b></div>
+        <div><span class="k">Target</span><b>${tgt}</b></div>
+        <div><span class="k">7-day avg</span><b>${st.cAvg == null ? '—' : Math.round(st.cAvg)}</b></div>
       </div>
     </div>
-  </section>`;
+    <form id="cal-form" class="row add-row">
+      <input id="cal-kcal" type="number" inputmode="numeric" placeholder="kcal" style="flex:0 0 96px">
+      <input id="cal-label" placeholder="What did you eat?">
+      <button class="btn primary shrink">Add</button>
+    </form>
+    <div class="quick">${[100, 250, 500].map(k => `<button class="chip" data-act="quick" data-k="${k}">+${k}</button>`).join('')}
+      ${foods.map(f => `<button class="chip food" data-act="quick" data-k="${f.kcal}" data-l="${esc(f.label)}">${esc(f.label)} <span>${f.kcal}</span></button>`).join('')}</div>
+    ${entries ? `<ul class="list entries">${entries}</ul><div class="small muted hint">Tap an entry to edit it.</div>` : ''}
+  </section>
+
+  <h2 class="sec">This week</h2>
+  <div class="tiles">
+    <div class="tile">
+      <div class="k">Weight trend</div>
+      <div class="v">${st.wRate == null ? '—' : sign(st.wRate) + '<small> lb/wk</small>'}</div>
+      ${wPill}
+      <div class="small muted">Goal ${sign(st.goal)} lb/wk · 7-day avg ${st.wAvg ? r1(st.wAvg) : '—'}${st.wAvg && st.wPrev ? ` (${sign(st.wAvg - st.wPrev, 1)})` : ''}</div>
+    </div>
+    <div class="tile">
+      <div class="k">Waist trend</div>
+      <div class="v">${st.waistRate == null ? '—' : sign(st.waistRate) + '<small> in/wk</small>'}</div>
+      ${waPill}
+      <div class="small muted">Latest ${st.waistLast ? st.waistLast.y + ' in' : '—'} · warn +${S.settings.waistWarn}, alarm +${S.settings.waistCrit}</div>
+    </div>
+    <div class="tile wide">
+      <div class="k">Calories · 7-day avg</div>
+      <div class="v">${st.cAvg == null ? '—' : Math.round(st.cAvg) + '<small> kcal</small>'}</div>
+      ${cPill} <span class="small muted">${st.cDays}/7 days logged</span>
+      ${calInfo}
+    </div>
+  </div>`;
 }
 
 function renderLift() {
@@ -533,7 +574,7 @@ function drawChart(cv, cfg) {
   const X = x => L + (x - x0) / (x1 - x0) * pw, Y = y => T + (1 - (y - lo) / (hi - lo)) * ph;
   const paint = hoverX => {
     c.clearRect(0, 0, W, H);
-    c.font = '11px sans-serif'; c.fillStyle = '#9aa3ad'; c.strokeStyle = '#2c323c'; c.lineWidth = 1;
+    c.font = '11px sans-serif'; c.fillStyle = '#9aa3ad'; c.strokeStyle = '#262a33'; c.lineWidth = 1;
     c.textAlign = 'right'; c.textBaseline = 'middle';
     for (const t of ticks) { const y = Math.round(Y(t)) + .5; c.beginPath(); c.moveTo(L, y); c.lineTo(W - R, y); c.stroke(); c.fillText(cfg.fmt ? cfg.fmt(t) : t, L - 6, y); }
     c.textAlign = 'center'; c.textBaseline = 'top';
@@ -558,7 +599,7 @@ function drawChart(cv, cfg) {
     c.setLineDash([]);
     if (hoverX != null) {
       c.strokeStyle = '#9aa3ad'; c.lineWidth = 1; c.beginPath(); c.moveTo(X(hoverX) + .5, T); c.lineTo(X(hoverX) + .5, T + ph); c.stroke();
-      for (const s of cfg.series) { const p = s.pts.find(q => q.x === hoverX); if (p && s.type !== 'bars') { c.fillStyle = s.color; c.strokeStyle = '#1c2027'; c.lineWidth = 2; c.beginPath(); c.arc(X(p.x), Y(p.y), 5, 0, 7); c.fill(); c.stroke(); } }
+      for (const s of cfg.series) { const p = s.pts.find(q => q.x === hoverX); if (p && s.type !== 'bars') { c.fillStyle = s.color; c.strokeStyle = '#171a21'; c.lineWidth = 2; c.beginPath(); c.arc(X(p.x), Y(p.y), 5, 0, 7); c.fill(); c.stroke(); } }
     }
   };
   paint(null);
@@ -619,7 +660,7 @@ function drawProgress() {
 /* ---------- events ---------- */
 document.querySelector('.tabs').addEventListener('click', e => {
   const b = e.target.closest('button[data-tab]'); if (!b) return;
-  ui.tab = b.dataset.tab; if (ui.tab === 'today') ui.logDate = todayStr();
+  ui.tab = b.dataset.tab; ui.editCal = null; ui.editTarget = false; if (ui.tab === 'today') ui.logDate = todayStr();
   render(); scrollTo(0, 0);
 });
 
@@ -637,7 +678,16 @@ main.addEventListener('click', e => {
       if (wa) d.waist = wa; else delete d.waist;
       break;
     }
-    case 'del-cal': { const d = day(); d.cals = d.cals.filter(c => c.id !== b.dataset.id); break; }
+    case 'del-cal': { const d = day(); d.cals = d.cals.filter(c => c.id !== b.dataset.id); ui.editCal = null; break; }
+    case 'edit-cal': ui.editCal = ui.editCal === b.dataset.id ? null : b.dataset.id; render(); $('#ec-kcal')?.focus(); return;
+    case 'save-cal': {
+      const c = day().cals.find(x => x.id === b.dataset.id), k = num($('#ec-kcal').value);
+      if (c && k) { c.kcal = Math.round(k); c.label = $('#ec-label').value.trim(); }
+      ui.editCal = null; break;
+    }
+    case 'quick': { const d = day(); (d.cals ||= []).push({ id: uid(), kcal: +b.dataset.k, label: b.dataset.l || '' }); break; }
+    case 'edit-target': ui.editTarget = !ui.editTarget; render(); $('#tgt-in')?.focus(); return;
+    case 'tgt-step': { const el = $('#tgt-in'); el.value = Math.max(0, (num(el.value) || 0) + +b.dataset.d); return; }
     case 'use-suggest': S.settings.calTarget = stats().suggest; break;
     case 'start': startSession(); break;
     case 'edit-sess': editSession(b.dataset.id); break;
@@ -672,6 +722,11 @@ main.addEventListener('click', e => {
 });
 
 main.addEventListener('submit', e => {
+  if (e.target.id === 'tgt-form') {
+    e.preventDefault();
+    const v = num($('#tgt-in').value); if (v > 0) S.settings.calTarget = Math.round(v);
+    ui.editTarget = false; save(); render(); return;
+  }
   if (e.target.id !== 'cal-form') return;
   e.preventDefault();
   const k = num($('#cal-kcal').value); if (!k) return;
