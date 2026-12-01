@@ -199,7 +199,7 @@ const fmtSet = s => `${s.w}×${s.r}${s.f ? 'F' : ''}`;
 function recommend(sl, v, n, mode, excludeId) {
   const h = history(v.id, mode, excludeId);
   const out = { notes: [], options: [], primary: null, last: null };
-  if (mode === 'heavy') return heavyRec(v, h, out);
+  if (mode === 'heavy') return heavyRec(v, h, n, out);
   if (!h.length) { out.none = `No history for ${v.name} yet. Pick a weight you can take to failure for ${sl.repMin}–${sl.repMax} reps.`; return out; }
   const inc = v.inc || 5, last = h[0].sets, top = last[0];
   out.last = `Last (${fmtDate(h[0].date)}): ${last.map(fmtSet).join(', ')}`;
@@ -233,26 +233,42 @@ function recommend(sl, v, n, mode, excludeId) {
   return out;
 }
 
-/* Heavy day (e.g. bench 5×3): add weight only once every set got all its reps. */
-function heavyRec(v, h, out) {
-  const { sets: hs, reps: hr } = v.heavy, inc = v.inc || 5;
-  const mk = (key, title, why, w) => ({ key, title, why, sets: Array.from({ length: hs }, () => ({ w, r: hr })) });
-  if (!h.length) { out.none = `No heavy-day history for ${v.name}. Pick a weight you can get for ${hs}×${hr} with about a rep left in the tank.`; return out; }
-  const last = h[0].sets, w = Math.max(...last.map(s => s.w));
-  const cleared = sets => sets.filter(s => s.w >= w && s.r >= hr).length >= hs;
+/* Heavy day: a top set (heaviest weight) + back-off sets, or straight sets if all the same weight.
+   Top set: add a rep at the same weight until you hit the rep target, then +jump.
+   Back-offs: once every back-off set hits the rep target, +jump. */
+// How many sets to lay out for a heavy day: last heavy session's structure, else the default
+const heavyN = v => history(v.id, 'heavy')[0]?.sets.length || v.heavy.sets;
+// "135×3, 125×3, 125×3, 125×3" → "135×3, 3× 125×3"
+function groupSets(sets, plus = '') {
+  const out = [];
+  for (const s of sets) { const k = `${s.w}×${s.r}${plus}`, l = out[out.length - 1]; if (l && l.k === k) l.c++; else out.push({ k, c: 1 }); }
+  return out.map(g => (g.c > 1 ? g.c + '× ' : '') + g.k).join(', ');
+}
+function heavyRec(v, h, n, out) {
+  const hr = v.heavy.reps, inc = v.inc || 5;
+  if (!h.length) { out.none = `No heavy-day history for ${v.name}. Work up to a top set of ${hr} with about a rep in the tank, then back-offs ~10% lighter.`; return out; }
+  const last = h[0].sets, top = Math.max(...last.map(s => s.w));
+  const tops = last.filter(s => s.w >= top), backs = last.filter(s => s.w < top);
   out.last = `Last heavy (${fmtDate(h[0].date)}): ${last.map(fmtSet).join(', ')}`;
-  const up = mk('load', 'More weight', `all ${hs}×${hr} at +${inc}`, r2(w + inc));
-  const same = mk('repeat', 'Same weight', `complete all ${hs}×${hr}`, w);
-  if (cleared(last)) {
-    out.primary = 'load'; out.options.push(up, same);
-    out.notes.push(`You got all ${hs}×${hr} at ${w}. Add ${inc}.`);
-  } else if (h[1] && Math.max(...h[1].sets.map(s => s.w)) === w && !cleared(h[1].sets)) {
-    const dw = Math.floor(w * 0.9 / inc) * inc;
-    out.primary = 'reset'; out.options.push(mk('reset', 'Reset', `~10% down, build back up`, dw), same);
-    out.notes.push(`Missed ${hs}×${hr} at ${w} two sessions in a row.`);
-  } else {
-    out.primary = 'repeat'; out.options.push(same, up);
-    out.notes.push(`Missed reps at ${w} last time. Finish all ${hs}×${hr} before adding weight.`);
+  const shape = Array.from({ length: n }, (_, i) => last[Math.min(i, last.length - 1)]);
+  const topR = Math.min(...tops.map(s => s.r)), topDone = topR >= hr;
+  const straight = !backs.length;
+  const bw = straight ? null : Math.max(...backs.map(s => s.w));
+  const backDone = !straight && backs.every(s => s.r >= hr);
+  const prog = shape.map(s => s.w >= top
+    ? (topDone ? { w: r2(top + inc), r: hr } : { w: top, r: straight ? hr : Math.min(hr, topR + 1) })
+    : (backDone ? { w: r2(s.w + inc), r: hr } : { w: s.w, r: hr }));
+  const hold = shape.map(s => ({ w: s.w, r: s.r }));
+  out.options.push({ key: 'prog', title: 'Progress', why: 'next step up', sets: prog }, { key: 'hold', title: 'Match last time', why: 'same weights, same reps', sets: hold });
+  out.primary = 'prog';
+  if (straight) out.notes.push(topDone ? `Got ${hr}+ on every set at ${top}. Add ${inc}.` : `Missed reps at ${top}. Get all sets to ${hr} before adding weight.`);
+  else {
+    out.notes.push(topDone ? `Top set: ${top}×${topR} done. Go to ${r2(top + inc)}.` : `Top set: ${top}×${topR}. Get it to ${Math.min(hr, topR + 1)} reps before adding weight.`);
+    out.notes.push(backDone ? `Back-offs: all hit ${hr}+ at ${bw}. Go to ${r2(bw + inc)}.` : `Back-offs: get ${hr} on each at ${bw} first.`);
+  }
+  if (h[1]) {
+    const p = h[1].sets, pTop = Math.max(...p.map(s => s.w)), pR = Math.min(...p.filter(s => s.w >= pTop).map(s => s.r));
+    if (pTop === top && pR >= topR && !topDone) out.notes.push(`Top set stuck at ${top}×${topR} two sessions running. Consider a lighter top set (−5–10 lb) for a week.`);
   }
   return out;
 }
@@ -281,7 +297,7 @@ function startSession() {
     ex: S.template.map(sl => {
       const vid = varById(sl, sl.last) ? sl.last : sl.variants[0].id, v = varById(sl, vid);
       const mode = v.heavy && sl.lastMode === 'heavy' ? 'heavy' : 'vol';
-      return fillFromRec({ slot: sl.id, v: vid, mode, n: mode === 'heavy' ? v.heavy.sets : sl.lastN || 2, sets: [], skip: false, opt: null });
+      return fillFromRec({ slot: sl.id, v: vid, mode, n: mode === 'heavy' ? heavyN(v) : sl.lastN || 2, sets: [], skip: false, opt: null });
     }),
   };
   save();
@@ -493,12 +509,12 @@ function renderAdjust(st) {
 /* Read-only look at what the next upper day will recommend (same logic the workout uses). */
 function previewRow(sl, v, mode) {
   const heavy = mode === 'heavy';
-  const n = heavy ? v.heavy.sets : sl.lastN || 2;
+  const n = heavy ? heavyN(v) : sl.lastN || 2;
   const rec = recommend(sl, v, n, mode);
   const tgt = o => `${o.sets[0].w} × ${o.sets[0].r}${heavy ? '' : '+'}`;
   const main = rec.options.find(o => o.key === rec.primary), alt = rec.options.find(o => o.key !== rec.primary);
   return `<div class="pv-row">
-    <div class="pv-l"><div class="pv-slot">${esc(sl.name)}</div><div class="pv-var">${esc(v.name)}${heavy ? ` · heavy ${v.heavy.sets}×${v.heavy.reps}` : ` · ${n} sets`}</div></div>
+    <div class="pv-l"><div class="pv-slot">${esc(sl.name)}</div><div class="pv-var">${esc(v.name)}${heavy ? ` · heavy` : ` · ${n} sets`}</div>${heavy && main && main.sets.length > 1 ? `<div class="pv-var">then ${groupSets(main.sets.slice(1))}</div>` : ''}</div>
     <div class="pv-tgt">${main ? `<b>${tgt(main)}</b><span>${esc(main.title)}${alt ? ` · or ${tgt(alt)}` : ''}</span>` : '<span>No history yet</span>'}</div>
   </div>`;
 }
@@ -560,16 +576,16 @@ function renderEx(e, i) {
   const rec = recommend(sl, v, e.n, e.mode, S.active.editing);
   const optHtml = o => {
     const f = o.sets[0];
-    const rest = heavy ? `all ${o.sets.length} sets` : o.sets.length > 1 ? 'then ' + o.sets.slice(1).map(x => `${x.w}×${x.r}+`).join(', ') : '';
+    const rest = heavy ? (o.sets.length > 1 ? 'then ' + groupSets(o.sets.slice(1)) : '') : o.sets.length > 1 ? 'then ' + o.sets.slice(1).map(x => `${x.w}×${x.r}+`).join(', ') : '';
     return `<button class="opt ${e.opt === o.key ? 'on' : ''}" data-act="opt" data-i="${i}" data-k="${o.key}">
       <span class="tgt">${f.w} lb × ${f.r}${heavy ? '' : '+'}</span>${o.key === rec.primary ? '<span class="star">RECOMMENDED</span>' : ''}<br>
       <span class="muted">${esc(o.title)}: ${esc(o.why)}${rest ? ' · ' + rest : ''}</span></button>`;
   };
   return `<section class="card ex ${e.skip ? 'skipped' : ''}" data-i="${i}">
-    <div class="ex-head"><div><div class="slot">${esc(sl.name)}</div><div class="small muted">${heavy ? `Heavy ${v.heavy.sets}×${v.heavy.reps}` : `${sl.repMin}–${sl.repMax} reps to failure`}</div></div>
+    <div class="ex-head"><div><div class="slot">${esc(sl.name)}</div><div class="small muted">${heavy ? `Heavy · top set + back-offs, ${v.heavy.reps} reps` : `${sl.repMin}–${sl.repMax} reps to failure`}</div></div>
       <button class="btn sm" data-act="skip" data-i="${i}">${e.skip ? 'Include' : 'Skip'}</button></div>
     <div class="chips">${sl.variants.map(x => `<button class="chip ${x.id === e.v ? 'on' : ''}" data-act="variant" data-i="${i}" data-v="${x.id}">${esc(x.name)}</button>`).join('')}</div>
-    ${v.heavy ? `<div class="seg" style="margin-right:8px">${[['vol', 'Volume'], ['heavy', `Heavy ${v.heavy.sets}×${v.heavy.reps}`]].map(([m, l]) => `<button class="${(e.mode || 'vol') === m ? 'on' : ''}" data-act="mode" data-i="${i}" data-m="${m}">${l}</button>`).join('')}</div>` : ''}
+    ${v.heavy ? `<div class="seg" style="margin-right:8px">${[['vol', 'Volume'], ['heavy', 'Heavy']].map(([m, l]) => `<button class="${(e.mode || 'vol') === m ? 'on' : ''}" data-act="mode" data-i="${i}" data-m="${m}">${l}</button>`).join('')}</div>` : ''}
     ${heavy ? '' : `<div class="seg">${[2, 3].map(n => `<button class="${e.n === n ? 'on' : ''}" data-act="nsets" data-i="${i}" data-n="${n}">${n} sets</button>`).join('')}</div>`}
     <div class="rec">
       ${rec.none ? `<div class="muted">${esc(rec.none)}</div>` : `<div class="last">${esc(rec.last)}</div>
@@ -861,7 +877,7 @@ main.addEventListener('click', e => {
     case 'del-sess': if (!confirm('Delete this session?')) return; S.sessions = S.sessions.filter(s => s.id !== b.dataset.id); break;
     case 'skip': ex.skip = !ex.skip; break;
     case 'variant': ex.v = b.dataset.v; ex.opt = null; fillFromRec(ex, false); break;
-    case 'mode': { const sl = slotById(ex.slot), v = varById(sl, ex.v); ex.mode = b.dataset.m; ex.n = ex.mode === 'heavy' ? v.heavy.sets : sl.lastN || 2; ex.opt = null; fillFromRec(ex, false); break; }
+    case 'mode': { const sl = slotById(ex.slot), v = varById(sl, ex.v); ex.mode = b.dataset.m; ex.n = ex.mode === 'heavy' ? heavyN(v) : sl.lastN || 2; ex.opt = null; fillFromRec(ex, false); break; }
     case 'nsets': ex.n = +b.dataset.n; fillFromRec(ex, true); break;
     case 'opt': ex.opt = b.dataset.k; fillFromRec(ex, true); break;
     case 'fail': ex.sets[j].f = !ex.sets[j].f; break;
