@@ -34,7 +34,7 @@ const DEFAULT_TEMPLATE = [
 
 function fresh() {
   return {
-    settings: { phase: 'bulk', goalRate: 0.5, cutRate: 1, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000, lastAdjust: null, height: null, sex: 'm' },
+    settings: { phase: 'bulk', goalRate: 0.5, cutRate: 1, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000, lastAdjust: null, height: null, sex: 'm', measures: ['shoulders', 'chest', 'arms', 'quads', 'calves'] },
     days: {},       // 'YYYY-MM-DD': { weight, waist, neck, hip, cals:[{id,kcal,label}] }
     template: DEFAULT_TEMPLATE.map(s => ({
       id: s.id, name: s.name, repMin: s.repMin, repMax: s.repMax, last: null, lastN: 2,
@@ -67,7 +67,9 @@ function migrate(s) {
 let S = load();
 const save = () => localStorage.setItem(KEY, JSON.stringify(S));
 
-const ui = { tab: 'today', logDate: todayStr(), range: 90, progVar: null, editCal: null, editTarget: false };
+const ui = { tab: 'today', logDate: todayStr(), range: 90, progVar: null, editCal: null, editTarget: false, showMeas: false, measK: null };
+const MEAS = { shoulders: 'Shoulders', chest: 'Chest', arms: 'Arms', quads: 'Quads', calves: 'Calves' };
+const measOn = () => (S.settings.measures || []).filter(k => MEAS[k]);
 
 /* ---------- math ---------- */
 function slope(pts) { // least squares, y per x(day)
@@ -389,6 +391,7 @@ function renderToday() {
     ${dW != null ? `<div class="small muted" style="margin-top:6px">${sign(dW, 1)} lb vs previous weigh-in. Daily swings are normal, so watch the trend.</div>` : ''}
     <button class="btn primary full" data-act="save-checkin">${d.weight ? 'Update' : 'Save'}</button>
   </section>
+  ${renderMeasCard(d)}
 
   <section class="card">
     <div class="card-h"><h2>Calories${isToday ? '' : ' · ' + fmtDate(ds)}</h2>
@@ -445,6 +448,23 @@ function renderToday() {
       ${cPill} <span class="small muted">${st.cDays}/7 days logged</span>
     </div>
   </div>`;
+}
+
+function lastMeasured() {
+  const ds = measOn().map(k => series(k).pop()).filter(Boolean).map(p => p.d).sort();
+  return ds.pop() || null;
+}
+function renderMeasCard(d) {
+  const ks = measOn(); if (!ks.length) return '';
+  const last = lastMeasured(), ago = last ? dayNum(todayStr()) - dayNum(last) : null;
+  const status = last ? `Last ${fmtDate(last)} · ${ago}d ago` : 'Not measured yet';
+  return `<section class="card">
+    <button class="card-h toggle" data-act="toggle-meas"><h2>Measurements</h2>
+      <span class="small ${ago != null && ago >= 14 ? 'due-txt' : 'muted'}">${status} ${ui.showMeas ? '▴' : '▾'}</span></button>
+    ${ui.showMeas ? `<div class="meas-grid">${ks.map(k => `<label>${MEAS[k]} <span class="unit">in</span><input id="in-${k}" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d[k] ?? ''}" placeholder="${series(k).pop()?.y ?? '—'}"></label>`).join('')}</div>
+      <div class="small muted" style="margin-top:8px">Every 2–4 weeks: same time of day, same spot, tape snug but not tight. Arms flexed, quads mid-thigh.</div>
+      <button class="btn primary full" data-act="save-meas">Save measurements</button>` : ''}
+  </section>`;
 }
 
 function renderAdjust(st) {
@@ -553,6 +573,19 @@ function renderTrends() {
   <section class="card"><h2>Waist (in)</h2>
     <div class="chart-wrap"><canvas id="ch-waist"></canvas><div class="tip"></div></div>
   </section>
+  ${measOn().length ? (() => {
+    const ks = measOn(); if (!ks.includes(ui.measK)) ui.measK = ks[0];
+    const rowsM = ks.map(k => {
+      const sr = series(k), l = sr[sr.length - 1]; if (!l) return `<tr><td>${MEAS[k]}</td><td>—</td><td>—</td><td>—</td></tr>`;
+      const m1 = sr.filter(p => p.x <= l.x - 28).pop(), f = sr[0];
+      return `<tr><td>${MEAS[k]}</td><td>${l.y}</td><td>${m1 ? sign(l.y - m1.y) : '—'}</td><td>${sr.length > 1 ? sign(l.y - f.y) : '—'}</td></tr>`;
+    }).join('');
+    return `<section class="card"><h2>Measurements (in)</h2>
+      <div class="seg scroll">${ks.map(k => `<button class="${ui.measK === k ? 'on' : ''}" data-act="meas-k" data-k="${k}">${MEAS[k]}</button>`).join('')}</div>
+      <div class="chart-wrap"><canvas id="ch-meas"></canvas><div class="tip"></div></div>
+      <table class="wk" style="margin-top:10px"><tr><th>Part</th><th>Latest</th><th>~4 wk</th><th>Total</th></tr>${rowsM}</table>
+    </section>`;
+  })() : ''}
   <section class="card"><h2>Est. body fat (%)</h2>
     <div class="chart-wrap"><canvas id="ch-bf"></canvas><div class="tip"></div></div>
   </section>
@@ -604,6 +637,8 @@ function renderSettings() {
       <div><label>Navy formula</label><div class="seg" style="margin-top:5px">${[['m', 'Male'], ['f', 'Female']].map(([k, l]) => `<button class="${s.sex === k ? 'on' : ''}" data-act="sex" data-p="${k}">${l}</button>`).join('')}</div></div>
     </div>
     <div class="small muted" style="margin-top:6px">Used only for the body-fat estimate. The female formula also asks for hips.</div>
+    <h3>Measurements to track</h3>
+    <div class="chips">${Object.entries(MEAS).map(([k, l]) => `<button class="chip ${measOn().includes(k) ? 'on' : ''}" data-act="meas-toggle" data-k="${k}">${l}</button>`).join('')}</div>
   </section>
   <section class="card">
     <h2>Waist limits</h2>
@@ -726,7 +761,7 @@ function trailingAvg(pts, days = 7) {
 function drawTrends() {
   const t = dayNum(todayStr());
   const W = series('weight'), Wa = series('waist'), C = calSeries();
-  const all = [...W, ...Wa, ...C], x0 = rangeStart(all);
+  const all = [...W, ...Wa, ...C, ...measOn().flatMap(k => series(k))], x0 = rangeStart(all);
   const cut = pts => pts.filter(p => p.x >= x0);
   const wAvg = cut(trailingAvg(W));
   const goal = wAvg.length ? [{ x: wAvg[0].x, y: wAvg[0].y }, { x: t, y: r2(wAvg[0].y + phaseGoal() / 7 * (t - wAvg[0].x)) }] : [];
@@ -737,6 +772,11 @@ function drawTrends() {
   drawChart($('#ch-waist'), { x0, x1: t, fmtTip: v => v + ' in', series: [
     { type: 'line', pts: cut(Wa), color: '#a78bfa', tip: 'Waist' },
     { type: 'dots', pts: cut(Wa), color: '#a78bfa' }] });
+  if (ui.measK && $('#ch-meas')) {
+    const M = cut(series(ui.measK));
+    drawChart($('#ch-meas'), { x0, x1: t, fmtTip: v => v + ' in', series: [
+      { type: 'line', pts: M, color: '#ff7a3d', tip: MEAS[ui.measK] }, { type: 'dots', pts: M, color: '#ff7a3d' }] });
+  }
   const BF = cut(bfSeries());
   drawChart($('#ch-bf'), { x0, x1: t, fmtTip: v => v + '%', series: [
     { type: 'line', pts: BF, color: '#f0a35e', tip: 'Body fat' }, { type: 'dots', pts: BF, color: '#f0a35e' }] });
@@ -806,6 +846,14 @@ main.addEventListener('click', e => {
     case 'cutgoal': S.settings.cutRate = +b.dataset.v; break;
     case 'phase': S.settings.phase = b.dataset.p; break;
     case 'sex': S.settings.sex = b.dataset.p; break;
+    case 'toggle-meas': ui.showMeas = !ui.showMeas; render(); return;
+    case 'save-meas': {
+      const d = day();
+      for (const k of measOn()) { const el = $('#in-' + k); if (!el) continue; const v = num(el.value); if (v) d[k] = v; else delete d[k]; }
+      ui.showMeas = false; break;
+    }
+    case 'meas-toggle': { const k = b.dataset.k, m = S.settings.measures; S.settings.measures = m.includes(k) ? m.filter(x => x !== k) : Object.keys(MEAS).filter(x => x === k || m.includes(x)); break; }
+    case 'meas-k': ui.measK = b.dataset.k; break;
     case 'apply-adjust': S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
     case 'keep-adjust': S.settings.lastAdjust = todayStr(); break;
     case 'use-phase': S.settings.phase = b.dataset.p; S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;

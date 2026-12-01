@@ -178,3 +178,12 @@ table.wk th{color:var(--muted);font-weight:700;border-top:0;font-size:11px;text-
 .phase-opt .pg{font-size:11px;color:var(--muted)}
 .phase-seg{display:flex}
 .phase-seg button{flex:1;padding:9px 0;font-size:14px}
+
+/* measurements */
+.toggle{width:100%;background:none;border:0;color:inherit;padding:0;margin:0;text-align:left}
+.toggle h2{margin:0}
+.due-txt{color:var(--accent2);font-weight:600}
+.meas-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px}
+.seg.scroll{display:flex;overflow-x:auto;max-width:100%;scrollbar-width:none}
+.seg.scroll::-webkit-scrollbar{display:none}
+.seg.scroll button{flex:0 0 auto}
