@@ -332,7 +332,7 @@ function render() {
   const m = $('#main');
   m.innerHTML = ({ today: renderToday, lift: renderLift, trends: renderTrends, settings: renderSettings })[ui.tab]();
   if (ui.tab === 'trends') drawTrends();
-  if (ui.tab === 'lift' && !S.active) drawProgress();
+  if (ui.tab === 'lift' && !S.active) { drawProgress(); drawMax(); }
 }
 
 const pill = (cls, icon, text) => `<span class="pill ${cls}">${icon} ${esc(text)}</span>`;
@@ -496,6 +496,39 @@ function renderAdjust(st) {
   </section>`;
 }
 
+/* Estimated 1RM for lifts with a heavy mode (bench): average of Epley + Brzycki, sets of 1–12 reps.
+   Uses every set of that lift, heavy or volume day. */
+const est1rm = (w, r) => !(w > 0) || !(r >= 1) || r > 12 ? null : r === 1 ? w : (w * (1 + r / 30) + w * 36 / (37 - r)) / 2;
+function maxSeries(vid) {
+  return history(vid, null).map(h => {
+    let best = null;
+    for (const st of h.sets) { const e = est1rm(st.w, st.r); if (e && (!best || e > best.e)) best = { e, st }; }
+    return best && { d: h.date, x: dayNum(h.date), y: Math.round(best.e), st: best.st };
+  }).filter(Boolean).reverse();
+}
+function renderMax() {
+  const t = dayNum(todayStr());
+  return S.template.flatMap(sl => sl.variants.filter(v => v.heavy).map(v => {
+    const M = maxSeries(v.id); if (!M.length) return '';
+    const bestIn = (a, b) => M.filter(p => p.x > a && p.x <= b).reduce((m, p) => !m || p.y > m.y ? p : m, null);
+    const cur = bestIn(t - 42, t) || M[M.length - 1], prev = bestIn(cur.x - 84, cur.x - 42);
+    return `<section class="card max-card">
+      <div class="card-h"><h2>Est. ${esc(v.name.replace(/ press$/i, ''))} max</h2>${prev ? pill(cur.y >= prev.y ? 'good' : 'warn', cur.y >= prev.y ? '▲' : '▼', `${cur.y - prev.y >= 0 ? '+' : ''}${cur.y - prev.y} lb`) : ''}</div>
+      <div class="max-v">${cur.y}<small> lb</small></div>
+      <div class="small muted">From ${fmtSet(cur.st)} on ${fmtDate(cur.d)} · best set in the last 6 weeks</div>
+      ${M.length > 1 ? `<div class="chart-wrap"><canvas id="ch-max-${v.id}" class="short"></canvas><div class="tip"></div></div>` : ''}
+    </section>`;
+  })).join('');
+}
+function drawMax() {
+  for (const sl of S.template) for (const v of sl.variants) {
+    const cv = document.getElementById('ch-max-' + v.id); if (!cv) continue;
+    const M = maxSeries(v.id);
+    drawChart(cv, { x0: M[0].x, x1: Math.max(M[M.length - 1].x, dayNum(todayStr())), fmtTip: x => x + ' lb',
+      series: [{ type: 'line', pts: M, color: '#ff4d6d', tip: 'Est. max' }, { type: 'dots', pts: M, color: '#ff4d6d' }] });
+  }
+}
+
 /* Read-only look at what the next upper day will recommend (same logic the workout uses). */
 function previewRow(sl, v, mode) {
   const heavy = mode === 'heavy';
@@ -533,6 +566,7 @@ function renderLift() {
     <p class="muted" style="margin:0 0 4px">${sess.length ? 'Last session: ' + fmtDate(sess[0].date) : 'No sessions yet.'}</p>
     <button class="btn primary full" data-act="start">Start upper day</button>
   </section>
+  ${renderMax()}
   ${renderPreview()}
   <section class="card">
     <h2>Exercise progress</h2>
@@ -958,7 +992,7 @@ main.addEventListener('change', e => {
   }
 });
 
-addEventListener('resize', () => { if (ui.tab === 'trends') drawTrends(); if (ui.tab === 'lift' && !S.active) drawProgress(); });
+addEventListener('resize', () => { if (ui.tab === 'trends') drawTrends(); if (ui.tab === 'lift' && !S.active) { drawProgress(); drawMax(); } });
 // New day while the app sat open in the background → jump the check-in to today.
 let seenDay = todayStr();
 document.addEventListener('visibilitychange', () => { if (!document.hidden && seenDay !== todayStr()) { seenDay = todayStr(); ui.logDate = seenDay; render(); } });
