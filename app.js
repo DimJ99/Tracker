@@ -34,8 +34,8 @@ const DEFAULT_TEMPLATE = [
 
 function fresh() {
   return {
-    settings: { goalRate: 0.5, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000 },
-    days: {},       // 'YYYY-MM-DD': { weight, waist, cals:[{id,kcal,label}] }
+    settings: { phase: 'bulk', goalRate: 0.5, cutRate: 1, waistWarn: 0.1, waistCrit: 0.2, calTarget: 3000, lastAdjust: null, height: null, sex: 'm' },
+    days: {},       // 'YYYY-MM-DD': { weight, waist, neck, hip, cals:[{id,kcal,label}] }
     template: DEFAULT_TEMPLATE.map(s => ({
       id: s.id, name: s.name, repMin: s.repMin, repMax: s.repMax, last: null, lastN: 2,
       variants: s.variants.map(([name, inc, heavy], i) => ({ id: s.id + '-' + i, name, inc, heavy: heavy || null })),
@@ -87,8 +87,45 @@ function calSeries() {
 }
 const inWin = (pts, a, b) => pts.filter(p => p.x > a && p.x <= b);
 
+const PHASES = { bulk: 'Bulk', maintain: 'Maintain', cut: 'Cut' };
+const round25 = x => Math.round(x / 25) * 25;
+// Weekly weight-change goal (lb/wk) for a phase
+const phaseGoal = (ph = S.settings.phase) => ph === 'cut' ? -S.settings.cutRate : ph === 'maintain' ? 0 : S.settings.goalRate;
+
+/* Maintenance estimate from what you actually ate vs how your weight actually moved.
+   Uses the longest window with enough data: 21 days (solid) → 14 (good) → 7 (rough). */
+function energyEstimate() {
+  const t = dayNum(todayStr()), W = series('weight'), C = calSeries();
+  for (const [win, conf] of [[21, 'solid'], [14, 'good'], [7, 'rough']]) {
+    const c = inWin(C, t - win - 1, t - 1), w = inWin(W, t - win, t);
+    if (c.length >= Math.ceil(win * 0.6) && w.length >= Math.ceil(win * 0.5) && w[w.length - 1].x - w[0].x >= win * 0.6) {
+      const rate = slope(w) * 7, intake = avg(c.map(p => p.y));
+      return { win, conf, rate, intake, tdee: intake - rate * 500 }; // 3500 kcal/lb ÷ 7 days
+    }
+  }
+  return null;
+}
+
+/* US Navy body-fat estimate (inches). Neck/hip change slowly, so the latest one on or before the waist date is used. */
+function navyBF(waist, neck, hip) {
+  const h = S.settings.height; if (!h || !waist || !neck) return null;
+  const v = S.settings.sex === 'f'
+    ? (hip ? 163.205 * Math.log10(waist + hip - neck) - 97.684 * Math.log10(h) - 78.387 : null)
+    : (waist > neck ? 86.010 * Math.log10(waist - neck) - 70.041 * Math.log10(h) + 36.76 : null);
+  return v == null || !isFinite(v) ? null : r1(v);
+}
+function bfSeries() {
+  const N = series('neck'), H = series('hip'), out = [];
+  for (const p of series('waist')) {
+    const n = N.filter(q => q.x <= p.x).pop(), hp = H.filter(q => q.x <= p.x).pop();
+    const v = navyBF(p.y, n && n.y, hp && hp.y);
+    if (v != null) out.push({ d: p.d, x: p.x, y: v });
+  }
+  return out;
+}
+
 function stats() {
-  const t = dayNum(todayStr()), g = S.settings.goalRate;
+  const t = dayNum(todayStr()), g = phaseGoal();
   const W = series('weight'), Wa = series('waist'), C = calSeries();
   const o = { goal: g };
 
@@ -112,15 +149,31 @@ function stats() {
   const c7 = inWin(C, t - 8, t - 1);
   o.cAvg = avg(c7.map(p => p.y)); o.cDays = c7.length;
 
-  // Estimated maintenance (TDEE) from the last 21 days: intake − stored energy
-  const c21 = inWin(C, t - 22, t - 1), w21 = inWin(W, t - 21, t);
-  if (c21.length >= 10 && w21.length >= 8 && w21[w21.length - 1].x - w21[0].x >= 14) {
-    const sl = slope(w21); // lb/day
-    o.tdee = avg(c21.map(p => p.y)) - sl * 3500;
-    o.suggest = Math.round((o.tdee + g * 500) / 25) * 25;
+  const BF = bfSeries();
+  o.bf = BF.length ? BF[BF.length - 1] : null;
+  o.bfPrev = o.bf ? BF.filter(p => p.x <= o.bf.x - 21).pop() : null;
+  o.est = energyEstimate();
+  if (o.est) {
+    o.tdee = o.est.tdee;
+    o.suggest = round25(o.tdee + g * 500);
     if (o.cAvg != null) o.paceAtAvg = (o.cAvg - o.tdee) * 7 / 3500;
   }
   return o;
+}
+
+/* Weekly auto-correct: target that would hit the phase goal, with a waist guard.
+   Moves at most 300 kcal per adjustment so one noisy week can't swing it wildly. */
+function autoAdjust(st) {
+  const e = st.est; if (!e) return null;
+  const ph = S.settings.phase, cur = S.settings.calTarget, waistGuard = ph !== 'cut';
+  const waistCut = !waistGuard ? 0 : st.waistLevel === 'crit' ? -250 : st.waistLevel === 'warn' ? -100 : 0;
+  const options = Object.keys(PHASES).map(k => ({ k, goal: phaseGoal(k), kcal: round25(e.tdee + phaseGoal(k) * 500 + (k === 'cut' ? 0 : waistCut)) }));
+  const ideal = options.find(o => o.k === ph).kcal;
+  const step = Math.max(-300, Math.min(300, ideal - cur));
+  const next = round25(cur + step);
+  const why = [`Ate <b>${Math.round(e.intake)}</b> avg · weight <b>${sign(e.rate)} lb/wk</b> (goal ${sign(st.goal)})`];
+  if (st.waistRate != null) why.push(`Waist <b>${sign(st.waistRate)} in/wk</b>${waistCut ? ` → ${waistCut} kcal waist guard` : ''}`);
+  return { options, ideal, next, delta: next - cur, capped: step !== ideal - cur, why, waistCut };
 }
 
 /* ---------- progressive overload ---------- */
@@ -280,7 +333,7 @@ function alertsHtml(st) {
   let h = '';
   if (st.waistLevel === 'crit') h += `<div class="alert crit"><b>⚠ Waist rising way too fast</b>Waist trend is ${sign(st.waistRate)} in/wk (alarm at ${S.settings.waistCrit}). You're gaining too much fat. Cut ~250 kcal/day now.</div>`;
   else if (st.waistLevel === 'warn') h += `<div class="alert warn"><b>▲ Waist creeping up</b>Waist trend is ${sign(st.waistRate)} in/wk (warning at ${S.settings.waistWarn}). Keep an eye on it, or trim ~100–150 kcal/day.</div>`;
-  if (st.wStatus === 'fast') h += `<div class="alert warn"><b>▲ Gaining faster than planned</b>Weight trend ${sign(st.wRate)} lb/wk vs goal ${sign(st.goal)} lb/wk.</div>`;
+  if (st.wStatus === 'fast') h += `<div class="alert warn"><b>▲ ${S.settings.phase === 'cut' ? 'Losing slower than planned' : 'Gaining faster than planned'}</b>Weight trend ${sign(st.wRate)} lb/wk vs goal ${sign(st.goal)} lb/wk. See Weekly auto-adjust below.</div>`;
   if (st.paceAtAvg != null && st.paceAtAvg > st.goal + st.wTol) h += `<div class="alert warn"><b>▲ Eating above your goal pace</b>Your 7-day average (${Math.round(st.cAvg)} kcal) projects ${sign(st.paceAtAvg)} lb/wk. Goal pace ≈ ${st.suggest} kcal.</div>`;
   return h;
 }
@@ -309,19 +362,12 @@ function renderToday() {
   const prevW = series('weight').filter(p => p.d < ds).pop();
   const dW = d.weight && prevW ? d.weight - prevW.y : null;
 
-  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', 'Too fast'), slow: pill('warn', '▼', 'Too slow'), na: pill('na', '…', 'Need ~1 wk') }[st.wStatus];
+  const ph = S.settings.phase;
+  const hiTxt = ph === 'cut' ? 'Losing too slow' : ph === 'maintain' ? 'Gaining' : 'Too fast';
+  const loTxt = ph === 'cut' ? 'Losing too fast' : ph === 'maintain' ? 'Losing' : 'Too slow';
+  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', hiTxt), slow: pill('warn', '▼', loTxt), na: pill('na', '…', 'Need ~1 wk') }[st.wStatus];
   const waPill = { na: pill('na', '…', 'Need ~2 wks'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
   const cPill = st.cAvg == null ? pill('na', '…', 'No data') : st.cAvg > tgt + 150 ? pill('warn', '▲', `${Math.round(st.cAvg - tgt)} over`) : st.cAvg < tgt - 150 ? pill('warn', '▼', `${Math.round(tgt - st.cAvg)} under`) : pill('good', '✓', 'On target');
-
-  let calInfo = '';
-  if (st.tdee) {
-    calInfo = `<div class="insight"><div>Est. maintenance <b>${Math.round(st.tdee)}</b> · goal pace needs <b>${st.suggest}</b> kcal</div>`;
-    if (st.paceAtAvg != null) calInfo += `<div>At your 7-day average you're on pace for <b>${sign(st.paceAtAvg)} lb/wk</b> (goal ${sign(st.goal)})</div>`;
-    if (Math.abs(st.suggest - tgt) >= 50) calInfo += `<button class="btn sm" data-act="use-suggest">Set target to ${st.suggest}</button>`;
-    calInfo += '</div>';
-  } else {
-    calInfo = `<div class="insight muted">Your maintenance estimate shows up after ~2–3 weeks of weight + calorie logs.</div>`;
-  }
 
   const foods = recentFoods();
   const entries = (d.cals || []).map(c => ui.editCal === c.id
@@ -333,10 +379,13 @@ function renderToday() {
   <section class="card">
     <div class="card-h"><h2>${isToday ? 'Morning check-in' : 'Check-in'}</h2>
       <input class="date-in" type="date" id="log-date" value="${ds}" max="${todayStr()}"></div>
-    <div class="row">
-      <label>Weight <span class="unit">lb</span><input id="in-weight" class="num-in" type="number" inputmode="decimal" step="0.1" value="${d.weight ?? ''}" placeholder="${st.wLast ? st.wLast.y : '—'}"></label>
-      <label>Waist <span class="unit">in · optional</span><input id="in-waist" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.waist ?? ''}" placeholder="${st.waistLast ? st.waistLast.y : '—'}"></label>
+    <label>Weight <span class="unit">lb</span><input id="in-weight" class="num-in" type="number" inputmode="decimal" step="0.1" value="${d.weight ?? ''}" placeholder="${st.wLast ? st.wLast.y : '—'}"></label>
+    <div class="row" style="margin-top:10px">
+      <label>Waist <span class="unit">in</span><input id="in-waist" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.waist ?? ''}" placeholder="${st.waistLast ? st.waistLast.y : '—'}"></label>
+      <label>Neck <span class="unit">in</span><input id="in-neck" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.neck ?? ''}" placeholder="${series('neck').pop()?.y ?? '—'}"></label>
+      ${S.settings.sex === 'f' ? `<label>Hip <span class="unit">in</span><input id="in-hip" class="num-in" type="number" inputmode="decimal" step="0.05" value="${d.hip ?? ''}" placeholder="${series('hip').pop()?.y ?? '—'}"></label>` : ''}
     </div>
+    <div class="small muted" style="margin-top:6px">Waist and neck are optional. Measure once or twice a week.</div>
     ${dW != null ? `<div class="small muted" style="margin-top:6px">${sign(dW, 1)} lb vs previous weigh-in. Daily swings are normal, so watch the trend.</div>` : ''}
     <button class="btn primary full" data-act="save-checkin">${d.weight ? 'Update' : 'Save'}</button>
   </section>
@@ -368,7 +417,9 @@ function renderToday() {
     ${entries ? `<ul class="list entries">${entries}</ul><div class="small muted hint">Tap an entry to edit it.</div>` : ''}
   </section>
 
-  <h2 class="sec">This week</h2>
+  ${renderAdjust(st)}
+
+  <h2 class="sec">This week · ${PHASES[S.settings.phase]}</h2>
   <div class="tiles">
     <div class="tile">
       <div class="k">Weight trend</div>
@@ -383,12 +434,40 @@ function renderToday() {
       <div class="small muted">Latest ${st.waistLast ? st.waistLast.y + ' in' : '—'} · warn +${S.settings.waistWarn}, alarm +${S.settings.waistCrit}</div>
     </div>
     <div class="tile wide">
+      <div class="k">Est. body fat · Navy</div>
+      ${st.bf ? `<div class="v">${st.bf.y}<small>%</small></div>
+        <div class="small muted">${st.bfPrev ? `${sign(st.bf.y - st.bfPrev.y, 1)}% vs ${fmtDate(st.bfPrev.d)} · ` : ''}just for fun, ±3–4% accuracy</div>`
+        : `<div class="small muted">${S.settings.height ? 'Log waist + neck to see it.' : 'Set your height in Settings, then log waist + neck.'}</div>`}
+    </div>
+    <div class="tile wide">
       <div class="k">Calories · 7-day avg</div>
       <div class="v">${st.cAvg == null ? '—' : Math.round(st.cAvg) + '<small> kcal</small>'}</div>
       ${cPill} <span class="small muted">${st.cDays}/7 days logged</span>
-      ${calInfo}
     </div>
   </div>`;
+}
+
+function renderAdjust(st) {
+  const a = autoAdjust(st), s = S.settings;
+  const since = s.lastAdjust ? dayNum(todayStr()) - dayNum(s.lastAdjust) : null;
+  const due = a && (since == null || since >= 7);
+  if (!a) return `<section class="card adjust"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('na', '…', 'Collecting')}</div>
+    <div class="small muted">Log your weight most mornings and your calories daily. After about a week it compares what you ate with how your weight and waist moved, then corrects your target for bulk, maintain or cut.</div></section>`;
+  const conf = { solid: '21-day data', good: '14-day data', rough: '7-day data (rough)' }[st.est.conf];
+  const head = Math.abs(a.delta) < 50
+    ? `<div class="verdict ok">✓ Stay at <b>${s.calTarget}</b>. You're on track.</div>`
+    : `<div class="verdict ${a.delta > 0 ? 'up' : 'down'}">${a.delta > 0 ? '▲ Raise' : '▼ Lower'} target <b>${s.calTarget} → ${a.next}</b> <span>(${a.delta > 0 ? '+' : ''}${a.delta}/day)</span></div>
+       ${a.capped ? `<div class="small muted">Full correction is ${a.ideal}; it moves at most 300 a week so one noisy week can't overcorrect.</div>` : ''}`;
+  return `<section class="card adjust ${due ? 'due' : ''}">
+    <div class="card-h"><h2>Weekly auto-adjust</h2>${due ? pill('crit', '●', 'Check-in due') : `<span class="small muted">next in ${7 - since}d</span>`}</div>
+    ${head}
+    <div class="why">${a.why.map(w => `<div>${w}</div>`).join('')}<div>Est. maintenance <b>${Math.round(st.tdee)}</b> kcal <span class="muted">· ${conf}</span></div></div>
+    ${Math.abs(a.delta) >= 50 ? `<div class="row" style="margin-top:12px"><button class="btn primary" data-act="apply-adjust" data-k="${a.next}">Apply ${a.next}</button><button class="btn" data-act="keep-adjust">Keep ${s.calTarget}</button></div>`
+      : `<button class="btn full" data-act="keep-adjust">Got it</button>`}
+    <div class="phase-opts">${a.options.map(o => `<button class="phase-opt ${o.k === s.phase ? 'on' : ''}" data-act="use-phase" data-p="${o.k}" data-k="${o.kcal}">
+      <span class="pk">${PHASES[o.k]}</span><span class="pv">${o.kcal}</span><span class="pg">${o.goal ? sign(o.goal, 2) + ' lb/wk' : 'hold'}</span></button>`).join('')}</div>
+    <div class="small muted hint">Tap a phase to switch to it and use its calories.</div>
+  </section>`;
 }
 
 function renderLift() {
@@ -469,10 +548,13 @@ function renderTrends() {
   </section>
   <section class="card"><h2>Weight (lb)</h2>
     <div class="chart-wrap"><canvas id="ch-weight"></canvas><div class="tip"></div></div>
-    <div class="legend"><span><i class="dot" style="background:#4e9bff88"></i>Daily</span><span><i style="background:#4e9bff"></i>7-day avg</span><span><i class="dash"></i>Goal pace</span></div>
+    <div class="legend"><span><i class="dot" style="background:#ff4d6d88"></i>Daily</span><span><i style="background:#ff4d6d"></i>7-day avg</span><span><i class="dash"></i>Goal pace</span></div>
   </section>
   <section class="card"><h2>Waist (in)</h2>
     <div class="chart-wrap"><canvas id="ch-waist"></canvas><div class="tip"></div></div>
+  </section>
+  <section class="card"><h2>Est. body fat (%)</h2>
+    <div class="chart-wrap"><canvas id="ch-bf"></canvas><div class="tip"></div></div>
   </section>
   <section class="card"><h2>Calories (kcal)</h2>
     <div class="chart-wrap"><canvas id="ch-cal"></canvas><div class="tip"></div></div>
@@ -503,12 +585,25 @@ function weeklyRows() {
 function renderSettings() {
   const s = S.settings;
   const presets = [[0.25, 'Lean +0.25'], [0.5, '+0.5'], [0.75, '+0.75'], [1, '+1.0']];
+  const cutPresets = [[0.5, '−0.5'], [1, '−1.0'], [1.5, '−1.5']];
   return `<section class="card">
-    <h2>Surplus goal</h2>
-    <div class="small muted">Target weight gain per week (lb). Flags fire if you gain faster or slower.</div>
-    <div class="chips">${presets.map(([v, l]) => `<button class="chip ${s.goalRate === v ? 'on' : ''}" data-act="goal" data-v="${v}">${l} lb/wk</button>`).join('')}</div>
+    <h2>Phase</h2>
+    <div class="seg phase-seg">${Object.entries(PHASES).map(([k, l]) => `<button class="${s.phase === k ? 'on' : ''}" data-act="phase" data-p="${k}">${l}</button>`).join('')}</div>
+    <h3>Bulk rate (gain per week)</h3>
+    <div class="chips">${presets.map(([v, l]) => `<button class="chip ${s.goalRate === v ? 'on' : ''}" data-act="goal" data-v="${v}">${l} lb</button>`).join('')}</div>
     <label>Custom (lb/week)<input type="number" step="0.05" inputmode="decimal" data-set="goalRate" value="${s.goalRate}"></label>
     <div class="small muted" style="margin-top:6px">≈ ${Math.round(s.goalRate * 500)} kcal/day above maintenance.</div>
+    <h3>Cut rate (loss per week)</h3>
+    <div class="chips">${cutPresets.map(([v, l]) => `<button class="chip ${s.cutRate === v ? 'on' : ''}" data-act="cutgoal" data-v="${v}">${l} lb</button>`).join('')}</div>
+    <div class="small muted">≈ ${Math.round(s.cutRate * 500)} kcal/day below maintenance.</div>
+  </section>
+  <section class="card">
+    <h2>Body</h2>
+    <div class="row">
+      <label>Height (in)<input type="number" step="0.5" inputmode="decimal" data-set="height" value="${s.height ?? ''}" placeholder="e.g. 70"></label>
+      <div><label>Navy formula</label><div class="seg" style="margin-top:5px">${[['m', 'Male'], ['f', 'Female']].map(([k, l]) => `<button class="${s.sex === k ? 'on' : ''}" data-act="sex" data-p="${k}">${l}</button>`).join('')}</div></div>
+    </div>
+    <div class="small muted" style="margin-top:6px">Used only for the body-fat estimate. The female formula also asks for hips.</div>
   </section>
   <section class="card">
     <h2>Waist limits</h2>
@@ -634,14 +729,17 @@ function drawTrends() {
   const all = [...W, ...Wa, ...C], x0 = rangeStart(all);
   const cut = pts => pts.filter(p => p.x >= x0);
   const wAvg = cut(trailingAvg(W));
-  const goal = wAvg.length ? [{ x: wAvg[0].x, y: wAvg[0].y }, { x: t, y: r2(wAvg[0].y + S.settings.goalRate / 7 * (t - wAvg[0].x)) }] : [];
+  const goal = wAvg.length ? [{ x: wAvg[0].x, y: wAvg[0].y }, { x: t, y: r2(wAvg[0].y + phaseGoal() / 7 * (t - wAvg[0].x)) }] : [];
   drawChart($('#ch-weight'), { x0, x1: t, fmtTip: v => v + ' lb', series: [
-    { type: 'dots', pts: cut(W), color: '#4e9bff88', tip: 'Weight' },
-    { type: 'line', pts: wAvg, color: '#4e9bff', tip: '7-day avg' },
+    { type: 'dots', pts: cut(W), color: '#ff4d6d88', tip: 'Weight' },
+    { type: 'line', pts: wAvg, color: '#ff4d6d', tip: '7-day avg' },
     { type: 'dash', pts: goal, color: '#9aa3ad' }] });
   drawChart($('#ch-waist'), { x0, x1: t, fmtTip: v => v + ' in', series: [
     { type: 'line', pts: cut(Wa), color: '#a78bfa', tip: 'Waist' },
     { type: 'dots', pts: cut(Wa), color: '#a78bfa' }] });
+  const BF = cut(bfSeries());
+  drawChart($('#ch-bf'), { x0, x1: t, fmtTip: v => v + '%', series: [
+    { type: 'line', pts: BF, color: '#f0a35e', tip: 'Body fat' }, { type: 'dots', pts: BF, color: '#f0a35e' }] });
   drawChart($('#ch-cal'), { x0, x1: t, zero: true, fmtTip: v => v + ' kcal', series: [
     { type: 'bars', pts: cut(C), color: '#2bb3a3', tip: 'Calories' },
     { type: 'dash', pts: [{ x: x0, y: S.settings.calTarget }, { x: t, y: S.settings.calTarget }], color: '#9aa3ad' }] });
@@ -653,7 +751,7 @@ function drawProgress() {
   const pts = h.map(x => ({ x: dayNum(x.date), y: r1(e1rm(x.sets[0].w, x.sets[0].r)) }));
   const t = dayNum(todayStr());
   drawChart($('#ch-e1rm'), { x0: pts.length ? pts[0].x : t, x1: Math.max(t, pts.length ? pts[pts.length - 1].x : t), fmtTip: v => v + ' e1RM',
-    series: [{ type: 'line', pts, color: '#4e9bff', tip: 'Top set' }, { type: 'dots', pts, color: '#4e9bff' }] });
+    series: [{ type: 'line', pts, color: '#ff4d6d', tip: 'Top set' }, { type: 'dots', pts, color: '#ff4d6d' }] });
   $('#prog-list').innerHTML = h.slice().reverse().slice(0, 8).map(x => `<div class="sess l">${fmtDate(x.date)}${x.mode === 'heavy' ? ' (heavy)' : ''} — ${x.sets.map(fmtSet).join(', ')}</div>`).join('');
 }
 
@@ -672,10 +770,11 @@ main.addEventListener('click', e => {
   const day = () => (S.days[ui.logDate] ||= {});
   switch (act) {
     case 'save-checkin': {
-      const w = num($('#in-weight').value), wa = num($('#in-waist').value);
       const d = day();
-      if (w) d.weight = w; else delete d.weight;
-      if (wa) d.waist = wa; else delete d.waist;
+      for (const k of ['weight', 'waist', 'neck', 'hip']) {
+        const el = $('#in-' + k); if (!el) continue;
+        const v = num(el.value); if (v) d[k] = v; else delete d[k];
+      }
       break;
     }
     case 'del-cal': { const d = day(); d.cals = d.cals.filter(c => c.id !== b.dataset.id); ui.editCal = null; break; }
@@ -704,6 +803,12 @@ main.addEventListener('click', e => {
     case 'cancel': if (!confirm(S.active.editing ? 'Discard changes?' : 'Cancel this workout? Entered sets will be lost.')) return; S.active = null; break;
     case 'range': ui.range = +b.dataset.d; break;
     case 'goal': S.settings.goalRate = +b.dataset.v; break;
+    case 'cutgoal': S.settings.cutRate = +b.dataset.v; break;
+    case 'phase': S.settings.phase = b.dataset.p; break;
+    case 'sex': S.settings.sex = b.dataset.p; break;
+    case 'apply-adjust': S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
+    case 'keep-adjust': S.settings.lastAdjust = todayStr(); break;
+    case 'use-phase': S.settings.phase = b.dataset.p; S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
     case 'heavy': { const v = S.template[i].variants[j]; v.heavy = v.heavy ? null : { sets: 5, reps: 3 }; break; }
     case 'add-var': S.template[i].variants.push({ id: uid(), name: 'New variation', inc: 5 }); break;
     case 'del-var': { const sl = S.template[i]; if (sl.variants.length < 2) return alert('A slot needs at least one variation.'); if (!confirm(`Remove ${sl.variants[j].name}? Its history stays in past sessions.`)) return; sl.variants.splice(j, 1); break; }
