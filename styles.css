@@ -219,3 +219,5 @@ table.wk th{color:var(--muted);font-weight:700;border-top:0;font-size:11px;text-
 .alert.hard{border-color:var(--crit);background:linear-gradient(160deg,rgba(255,45,85,.2),rgba(255,45,85,.06));box-shadow:0 0 24px rgba(255,45,85,.15)}
 .alert.hard b{font-size:16px}
 .alert.hard .btn{margin-top:10px}
+.progress{height:6px;background:var(--card3);border-radius:3px;overflow:hidden;margin:2px 0 10px}
+.progress>div{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:3px}
