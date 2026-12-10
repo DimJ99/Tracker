@@ -203,11 +203,16 @@ const varById = (sl, id) => sl && sl.variants.find(v => v.id === id);
 const e1rm = (w, r) => w * (1 + r / 30);
 const modeOf = e => e.mode || 'vol';
 // Past sessions for one variation (newest first). mode null = volume + heavy together.
+// Find a variation by id in any slot
+const varAny = vid => { for (const sl of S.template) { const v = sl.variants.find(x => x.id === vid); if (v) return v; } return null; };
+// "Fresh start" (form change): sessions before the reset no longer count for targets, stalls or charts.
+const afterReset = (v, date, t) => !v || !v.reset || date > v.reset.date || (date === v.reset.date && t >= v.reset.t);
 function history(vid, mode, excludeId) {
+  const v = varAny(vid);
   return S.sessions
     .filter(s => s.id !== excludeId)
     .map(s => ({ date: s.date, t: s.t, ex: s.ex.find(e => e.v === vid && (!mode || modeOf(e) === mode)) }))
-    .filter(h => h.ex && h.ex.sets.length)
+    .filter(h => h.ex && h.ex.sets.length && afterReset(v, h.date, h.t))
     .sort((a, b) => b.date.localeCompare(a.date) || b.t - a.t)
     .map(h => ({ date: h.date, mode: modeOf(h.ex), sets: h.ex.sets }));
 }
@@ -218,6 +223,7 @@ const fmtSet = s => `${s.w}×${s.r}${s.f ? 'F' : ''}`;
 function recommend(sl, v, n, mode, excludeId) {
   const h = history(v.id, mode, excludeId);
   const out = { notes: [], options: [], primary: null, last: null };
+  if (!h.length && v.reset) { out.none = `Fresh start since ${fmtDate(v.reset.date)}. No targets today. Just log what you do with the new form, and next session builds from it.`; return out; }
   if (mode === 'heavy') return heavyRec(v, h, n, out);
   if (!h.length) { out.none = `No history for ${v.name} yet. Pick a weight you can take to failure for ${sl.repMin}–${sl.repMax} reps.`; return out; }
   const inc = v.inc || 5, last = h[0].sets, top = last[0];
@@ -677,6 +683,8 @@ function renderEx(e, i) {
       <div class="opts">${rec.options.map(optHtml).join('')}</div>
       ${rec.notes.map(n => `<div class="note">• ${esc(n)}</div>`).join('')}`}
     </div>
+    ${v.reset ? `<div class="fresh">↺ Fresh start since ${fmtDate(v.reset.date)} · <button class="linkbtn" data-act="undo-reset" data-i="${i}">undo</button></div>`
+      : `<button class="linkbtn fresh-btn" data-act="reset-var" data-i="${i}">↺ Changed form? Start fresh</button>`}
     <table class="sets"><tr><th></th><th>Weight</th><th>Reps</th><th>Fail</th><th></th></tr>
     ${e.sets.map((s, j) => `<tr>
       <td class="n">${j + 1}</td>
@@ -793,7 +801,9 @@ function renderSettings() {
       <div class="varrow small muted" style="margin-top:6px"><span>Variation</span><span>Jump</span><span></span></div>
       ${sl.variants.map((v, j) => `<div class="varrow"><input data-slot="${i}" data-var="${j}" data-k="name" value="${esc(v.name)}"><input type="number" step="any" data-slot="${i}" data-var="${j}" data-k="inc" value="${v.inc}"><button class="x" data-act="del-var" data-i="${i}" data-j="${j}">×</button></div>
       ${v.heavy ? `<div class="heavyrow small muted">Heavy mode <input type="number" data-slot="${i}" data-var="${j}" data-hk="sets" value="${v.heavy.sets}"> sets × <input type="number" data-slot="${i}" data-var="${j}" data-hk="reps" value="${v.heavy.reps}"> reps <button class="linkbtn" data-act="heavy" data-i="${i}" data-j="${j}">remove</button></div>`
-        : `<button class="linkbtn small" style="margin:-4px 0 4px" data-act="heavy" data-i="${i}" data-j="${j}">+ heavy mode (e.g. 5×3)</button>`}`).join('')}
+        : `<button class="linkbtn small" style="margin:-4px 0 4px" data-act="heavy" data-i="${i}" data-j="${j}">+ heavy mode (e.g. 5×3)</button>`}
+      ${v.reset ? `<div class="fresh small">↺ Fresh start since ${fmtDate(v.reset.date)} · <button class="linkbtn" data-act="undo-reset-s" data-i="${i}" data-j="${j}">undo</button></div>`
+        : `<button class="linkbtn small" style="margin:-4px 0 4px 12px" data-act="reset-var-s" data-i="${i}" data-j="${j}">↺ fresh start</button>`}`).join('')}
       <button class="linkbtn" data-act="add-var" data-i="${i}">+ Add variation</button>
       <button class="linkbtn" style="color:var(--crit);float:right" data-act="del-slot" data-i="${i}">Remove slot</button>
     </div>`).join('')}
@@ -993,6 +1003,22 @@ main.addEventListener('click', e => {
     case 'apply-adjust': S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
     case 'keep-adjust': S.settings.lastAdjust = todayStr(); break;
     case 'use-phase': S.settings.phase = b.dataset.p; S.settings.calTarget = +b.dataset.k; S.settings.lastAdjust = todayStr(); break;
+    case 'reset-var': case 'undo-reset': {
+      const sl = slotById(ex.slot), v = varById(sl, ex.v);
+      if (act === 'reset-var') {
+        if (!confirm(`Fresh start for ${v.name}?\n\nOld sessions stay in your history but stop counting for targets and warnings. Today becomes the new baseline.`)) return;
+        v.reset = { date: S.active.date, t: Date.now() - 1 };
+      } else delete v.reset;
+      ex.opt = null; fillFromRec(ex, true); break;
+    }
+    case 'reset-var-s': case 'undo-reset-s': {
+      const v = S.template[i].variants[j];
+      if (act === 'reset-var-s') {
+        if (!confirm(`Fresh start for ${v.name}? Old sessions stop counting for targets; your next session becomes the baseline.`)) return;
+        v.reset = { date: todayStr(), t: Date.now() };
+      } else delete v.reset;
+      break;
+    }
     case 'heavy': { const v = S.template[i].variants[j]; v.heavy = v.heavy ? null : { sets: 5, reps: 3 }; break; }
     case 'add-var': S.template[i].variants.push({ id: uid(), name: 'New variation', inc: 5 }); break;
     case 'del-var': { const sl = S.template[i]; if (sl.variants.length < 2) return alert('A slot needs at least one variation.'); if (!confirm(`Remove ${sl.variants[j].name}? Its history stays in past sessions.`)) return; sl.variants.splice(j, 1); break; }

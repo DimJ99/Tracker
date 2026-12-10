@@ -221,3 +221,8 @@ table.wk th{color:var(--muted);font-weight:700;border-top:0;font-size:11px;text-
 .alert.hard .btn{margin-top:10px}
 .progress{height:6px;background:var(--card3);border-radius:3px;overflow:hidden;margin:2px 0 10px}
 .progress>div{height:100%;background:linear-gradient(90deg,var(--accent),var(--accent2));border-radius:3px}
+
+/* fresh start (form change) */
+.fresh{font-size:12.5px;color:var(--accent2);margin:2px 0 4px}
+.fresh .linkbtn{padding:0;font-size:12.5px}
+.fresh-btn{font-size:12.5px;color:var(--muted);padding:2px 0 4px}
