@@ -101,20 +101,25 @@ const round25 = x => Math.round(x / 25) * 25;
 // Weekly weight-change goal (lb/wk) for a phase
 const phaseGoal = (ph = S.settings.phase) => ph === 'cut' ? -S.settings.cutRate : ph === 'maintain' ? 0 : S.settings.goalRate;
 
-/* Maintenance estimate from what you actually ate vs how your weight actually moved.
-   Never uses less than 2 full weeks: water/glycogen swings make shorter windows lie.
-   Longest window with enough data wins: 28 days (solid) → 21 (good) → ~2 weeks. */
-const MIN_SPAN = 13; // first → last weigh-in at least 13 days apart = 14 calendar days
+/* Weight pace = this week's average weight − last week's average (lb/wk), over the past 2 weeks.
+   Averaging each week cancels day-to-day water swings; it matches the 7-day avg line on the Trends chart.
+   Needs 4+ weigh-ins in each of the two weeks. */
+function weeklyPace(t = dayNum(todayStr())) {
+  const W = series('weight'), a = inWin(W, t - 7, t), b = inWin(W, t - 14, t - 7);
+  if (a.length < 4 || b.length < 4) return null;
+  const now = avg(a.map(p => p.y)), prev = avg(b.map(p => p.y));
+  return { now, prev, rate: now - prev };
+}
+
+/* Maintenance estimate from the same 2 weeks: average calories eaten − what the weight change says you stored.
+   Re-runs every day, but the auto-adjust card only asks you to act once a week. */
 function energyEstimate() {
-  const t = dayNum(todayStr()), W = series('weight'), C = calSeries();
-  for (const [win, conf] of [[28, 'solid'], [21, 'good'], [16, 'min']]) {
-    const c = inWin(C, t - win - 1, t - 1), w = inWin(W, t - win, t);
-    if (c.length >= Math.max(10, Math.ceil(win * 0.6)) && w.length >= Math.max(8, Math.ceil(win * 0.5)) && w[w.length - 1].x - w[0].x >= MIN_SPAN) {
-      const rate = slope(w) * 7, intake = avg(c.map(p => p.y));
-      return { win, conf, rate, intake, tdee: intake - rate * 500 }; // 3500 kcal/lb ÷ 7 days
-    }
-  }
-  return null;
+  const t = dayNum(todayStr()), pace = weeklyPace(t);
+  if (!pace) return null;
+  const c = inWin(calSeries(), t - 15, t - 1); // last 14 complete days
+  if (c.length < 10) return null;
+  const intake = avg(c.map(p => p.y));
+  return { conf: 'min', rate: pace.rate, intake, tdee: intake - pace.rate * 500, calDays: c.length }; // 3500 kcal/lb ÷ 7 days
 }
 
 /* US Navy body-fat estimate (inches). Neck/hip change slowly, so the latest one on or before the waist date is used. */
@@ -143,9 +148,9 @@ function stats() {
   // Weight: 7-day avg vs prior 7, and 14-day regression slope (lb/week)
   o.wAvg = avg(inWin(W, t - 7, t).map(p => p.y));
   o.wPrev = avg(inWin(W, t - 14, t - 7).map(p => p.y));
-  // Weight trend: fitted over up to 3 weeks, and only once you have 2+ weeks of weigh-ins
-  const w21 = inWin(W, t - 21, t);
-  o.wRate = (w21.length >= 8 && w21[w21.length - 1].x - w21[0].x >= MIN_SPAN) ? slope(w21) * 7 : null;
+  // Weight pace: this week's avg vs last week's avg (needs 2 weeks of weigh-ins)
+  o.pace = weeklyPace(t);
+  o.wRate = o.pace ? o.pace.rate : null;
   o.weighDays = W.length ? t - W[0].x + 1 : 0;
   o.wLast = W.length ? W[W.length - 1] : null;
   const tol = Math.max(0.15, Math.abs(g) * 0.3);
@@ -407,7 +412,7 @@ function renderToday() {
   const ph = S.settings.phase;
   const hiTxt = ph === 'cut' ? 'Losing too slow' : ph === 'maintain' ? 'Gaining' : 'Too fast';
   const loTxt = ph === 'cut' ? 'Losing too fast' : ph === 'maintain' ? 'Losing' : 'Too slow';
-  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', hiTxt), slow: pill('warn', '▼', loTxt), na: pill('na', '…', `Day ${Math.min(st.weighDays, 14)} of 14`) }[st.wStatus];
+  const wPill = { ok: pill('good', '✓', 'On track'), fast: pill('warn', '▲', hiTxt), slow: pill('warn', '▼', loTxt), na: pill('na', '…', st.weighDays < 14 ? `Day ${st.weighDays} of 14` : 'Need 4+ weigh-ins/wk') }[st.wStatus];
   const waPill = st.waistCut ? pill('crit', '🛑', 'Cutoff') : { na: pill('na', '…', 'Need ~2 wks'), crit: pill('crit', '⚠', 'Too fast'), warn: pill('warn', '▲', 'Creeping'), ok: pill('good', '✓', 'OK') }[st.waistLevel];
   const cPill = st.cAvg == null ? pill('na', '…', 'No data') : st.cAvg > tgt + 150 ? pill('warn', '▲', `${Math.round(st.cAvg - tgt)} over`) : st.cAvg < tgt - 150 ? pill('warn', '▼', `${Math.round(tgt - st.cAvg)} under`) : pill('good', '✓', 'On target');
 
@@ -472,7 +477,7 @@ function renderToday() {
       <div class="k">Weight trend</div>
       <div class="v">${st.wRate == null ? '—' : sign(st.wRate) + '<small> lb/wk</small>'}</div>
       ${wPill}
-      <div class="small muted">Goal ${sign(st.goal)} lb/wk · 7-day avg ${st.wAvg ? r1(st.wAvg) : '—'}${st.wAvg && st.wPrev ? ` (${sign(st.wAvg - st.wPrev, 1)})` : ''}</div>
+      <div class="small muted">Goal ${sign(st.goal)} lb/wk · ${st.pace ? `this wk avg ${r1(st.pace.now)} vs last wk ${r1(st.pace.prev)}` : `7-day avg ${st.wAvg ? r1(st.wAvg) : '—'}`}</div>
     </div>
     <div class="tile">
       <div class="k">Waist trend</div>
@@ -537,8 +542,8 @@ function renderAdjust(st) {
   const due = a && (since == null || since >= 7);
   if (!a) return `<section class="card adjust"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('na', '…', 'Collecting')}</div>
     <div class="progress"><div style="width:${Math.min(100, st.weighDays / 14 * 100)}%"></div></div>
-    <div class="small muted">Day ${Math.min(st.weighDays, 14)} of 14. Log your weight most mornings (8+ weigh-ins) and calories daily (10+ days). After 2 full weeks it compares what you ate with how your weight and waist moved, then corrects your target. Anything shorter is mostly water weight, so it won't guess.</div></section>`;
-  const conf = { solid: '4 weeks of data', good: '3 weeks of data', min: '2 weeks of data' }[st.est.conf];
+    <div class="small muted">Day ${Math.min(st.weighDays, 14)} of 14. Weigh in most mornings (4+ per week) and log calories daily (10+ of 14 days). After 2 weeks it compares this week's average weight with last week's and your calories, then corrects your target once a week. Anything shorter is mostly water weight, so it won't guess.</div></section>`;
+  const conf = `past 2 weeks · ${st.est.calDays}/14 days of calories`;
   if (st.waistCut && s.phase !== 'cut') {
     const ck = cutKcal(st);
     return `<section class="card adjust due"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('crit', '🛑', 'Cutoff hit')}</div>
