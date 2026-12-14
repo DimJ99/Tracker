@@ -101,14 +101,17 @@ const round25 = x => Math.round(x / 25) * 25;
 // Weekly weight-change goal (lb/wk) for a phase
 const phaseGoal = (ph = S.settings.phase) => ph === 'cut' ? -S.settings.cutRate : ph === 'maintain' ? 0 : S.settings.goalRate;
 
-/* Weight pace = this week's average weight − last week's average (lb/wk), over the past 2 weeks.
-   Averaging each week cancels day-to-day water swings; it matches the 7-day avg line on the Trends chart.
-   Needs 4+ weigh-ins in each of the two weeks. */
+/* Weight pace (lb/wk) from weekly AVERAGES, as a rolling 2-week window:
+   pace = (this week's avg − avg two weeks ago) ÷ 2 = the mean of the last two week-to-week changes,
+   so one water/carb-heavy week only counts half. Each week needs 4+ weigh-ins.
+   With only 2 weeks of data it falls back to a single week-to-week change, flagged as early. */
 function weeklyPace(t = dayNum(todayStr())) {
-  const W = series('weight'), a = inWin(W, t - 7, t), b = inWin(W, t - 14, t - 7);
-  if (a.length < 4 || b.length < 4) return null;
-  const now = avg(a.map(p => p.y)), prev = avg(b.map(p => p.y));
-  return { now, prev, rate: now - prev };
+  const W = series('weight'), wk = k => inWin(W, t - 7 * (k + 1), t - 7 * k);
+  const [w0, w1, w2] = [wk(0), wk(1), wk(2)];
+  const A = a => avg(a.map(p => p.y));
+  if (w0.length < 4 || w1.length < 4) return null;
+  if (w2.length >= 4) return { weeks: 2, now: A(w0), mid: A(w1), from: A(w2), rate: (A(w0) - A(w2)) / 2 };
+  return { weeks: 1, now: A(w0), from: A(w1), rate: A(w0) - A(w1) };
 }
 
 /* Maintenance estimate from the same 2 weeks: average calories eaten − what the weight change says you stored.
@@ -119,7 +122,7 @@ function energyEstimate() {
   const c = inWin(calSeries(), t - 15, t - 1); // last 14 complete days
   if (c.length < 10) return null;
   const intake = avg(c.map(p => p.y));
-  return { conf: 'min', rate: pace.rate, intake, tdee: intake - pace.rate * 500, calDays: c.length }; // 3500 kcal/lb ÷ 7 days
+  return { weeks: pace.weeks, rate: pace.rate, intake, tdee: intake - pace.rate * 500, calDays: c.length }; // 3500 kcal/lb ÷ 7 days
 }
 
 /* US Navy body-fat estimate (inches). Neck/hip change slowly, so the latest one on or before the waist date is used. */
@@ -195,11 +198,12 @@ function autoAdjust(st) {
   const waistCut = !waistGuard ? 0 : st.waistLevel === 'crit' ? -250 : st.waistLevel === 'warn' ? -100 : 0;
   const options = Object.keys(PHASES).map(k => ({ k, goal: phaseGoal(k), kcal: round25(e.tdee + phaseGoal(k) * 500 + (k === 'cut' ? 0 : waistCut)) }));
   const ideal = options.find(o => o.k === ph).kcal;
-  const step = Math.max(-300, Math.min(300, ideal - cur));
+  const cap = e.weeks === 2 ? 300 : 150; // smaller steps while there's only 1 week-to-week change
+  const step = Math.max(-cap, Math.min(cap, ideal - cur));
   const next = round25(cur + step);
   const why = [`Ate <b>${Math.round(e.intake)}</b> avg · weight <b>${sign(e.rate)} lb/wk</b> (goal ${sign(st.goal)})`];
   if (st.waistRate != null) why.push(`Waist <b>${sign(st.waistRate)} in/wk</b>${waistCut ? ` → ${waistCut} kcal waist guard` : ''}`);
-  return { options, ideal, next, delta: next - cur, capped: step !== ideal - cur, why, waistCut };
+  return { options, ideal, next, delta: next - cur, capped: step !== ideal - cur, cap, why, waistCut };
 }
 
 /* ---------- progressive overload ---------- */
@@ -477,7 +481,7 @@ function renderToday() {
       <div class="k">Weight trend</div>
       <div class="v">${st.wRate == null ? '—' : sign(st.wRate) + '<small> lb/wk</small>'}</div>
       ${wPill}
-      <div class="small muted">Goal ${sign(st.goal)} lb/wk · ${st.pace ? `this wk avg ${r1(st.pace.now)} vs last wk ${r1(st.pace.prev)}` : `7-day avg ${st.wAvg ? r1(st.wAvg) : '—'}`}</div>
+      <div class="small muted">Goal ${sign(st.goal)} lb/wk · ${!st.pace ? `7-day avg ${st.wAvg ? r1(st.wAvg) : '—'}` : st.pace.weeks === 2 ? `wk avgs ${r1(st.pace.from)} → ${r1(st.pace.mid)} → ${r1(st.pace.now)}` : `wk avgs ${r1(st.pace.from)} → ${r1(st.pace.now)} (early, 1 wk)`}</div>
     </div>
     <div class="tile">
       <div class="k">Waist trend</div>
@@ -543,7 +547,7 @@ function renderAdjust(st) {
   if (!a) return `<section class="card adjust"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('na', '…', 'Collecting')}</div>
     <div class="progress"><div style="width:${Math.min(100, st.weighDays / 14 * 100)}%"></div></div>
     <div class="small muted">Day ${Math.min(st.weighDays, 14)} of 14. Weigh in most mornings (4+ per week) and log calories daily (10+ of 14 days). After 2 weeks it compares this week's average weight with last week's and your calories, then corrects your target once a week. Anything shorter is mostly water weight, so it won't guess.</div></section>`;
-  const conf = `past 2 weeks · ${st.est.calDays}/14 days of calories`;
+  const conf = st.est.weeks === 2 ? `rolling 2-week pace · ${st.est.calDays}/14 days of calories` : `early: only 1 week-to-week change, so smaller steps · ${st.est.calDays}/14 days of calories`;
   if (st.waistCut && s.phase !== 'cut') {
     const ck = cutKcal(st);
     return `<section class="card adjust due"><div class="card-h"><h2>Weekly auto-adjust</h2>${pill('crit', '🛑', 'Cutoff hit')}</div>
@@ -554,7 +558,7 @@ function renderAdjust(st) {
   const head = Math.abs(a.delta) < 50
     ? `<div class="verdict ok">✓ Stay at <b>${s.calTarget}</b>. You're on track.</div>`
     : `<div class="verdict ${a.delta > 0 ? 'up' : 'down'}">${a.delta > 0 ? '▲ Raise' : '▼ Lower'} target <b>${s.calTarget} → ${a.next}</b> <span>(${a.delta > 0 ? '+' : ''}${a.delta}/day)</span></div>
-       ${a.capped ? `<div class="small muted">Full correction is ${a.ideal}; it moves at most 300 a week so one noisy week can't overcorrect.</div>` : ''}`;
+       ${a.capped ? `<div class="small muted">Full correction is ${a.ideal}; it moves at most ${a.cap} a week so one noisy week can't overcorrect.</div>` : ''}`;
   return `<section class="card adjust ${due ? 'due' : ''}">
     <div class="card-h"><h2>Weekly auto-adjust</h2>${due ? pill('crit', '●', 'Check-in due') : `<span class="small muted">next in ${7 - since}d</span>`}</div>
     ${head}
